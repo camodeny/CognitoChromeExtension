@@ -1,11 +1,33 @@
 const API_BASE = "https://jimaku.cc";
 const ANILIST_API = "https://graphql.anilist.co";
 const TOP_FRAME_ID = 0;
+const AUTO_LOAD_SESSION_PREFIX = "autoLoadTab:";
+const AUTO_LOAD_RETRY_COOLDOWN_MS = 60000;
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "LOAD_SUBTITLES_FOR_TAB") {
     loadSubtitlesForTab(message.tabId, message.payload)
       .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "PAGE_METADATA_CHANGED") {
+    const tabId = sender.tab?.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "Missing tab context." });
+      return;
+    }
+
+    maybeAutoLoadForTab(tabId, message.payload)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "DISABLE_AUTO_LOAD_FOR_TAB") {
+    disableAutoLoadForTab(message.tabId)
+      .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
@@ -39,22 +61,35 @@ async function ensureContentScript(tabId) {
   });
 }
 
-async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId }) {
+async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId, entryId, entryName }, options = {}) {
   await ensureContentScript(tabId);
 
-  const aniListMatch = await resolveAniListMatch(title, anilistId);
-  const resolvedAniListId = aniListMatch?.id || anilistId || null;
-  const entry = await findEntry(apiKey, { title, anilistId: resolvedAniListId });
-  if (!entry?.id) {
-    throw new Error("No matching Jimaku entry found.");
+  const numericEpisode = Number(episode);
+  if (!Number.isFinite(numericEpisode) || numericEpisode < 1) {
+    throw new Error("Provide a valid episode number.");
   }
 
-  const files = await getFiles(apiKey, entry.id, episode);
+  let aniListMatch = null;
+  let resolvedAniListId = anilistId || null;
+  let entry = entryId
+    ? { id: entryId, name: entryName || title || "Jimaku" }
+    : null;
+
+  if (!entry) {
+    aniListMatch = await resolveAniListMatch(title, anilistId);
+    resolvedAniListId = aniListMatch?.id || anilistId || null;
+    entry = await findEntry(apiKey, { title, anilistId: resolvedAniListId });
+    if (!entry?.id) {
+      throw new Error("No matching Jimaku entry found.");
+    }
+  }
+
+  const files = await getFiles(apiKey, entry.id, numericEpisode);
   if (!Array.isArray(files) || files.length === 0) {
-    throw new Error(`No subtitle files found for episode ${episode}.`);
+    throw new Error(`No subtitle files found for episode ${numericEpisode}.`);
   }
 
-  const bestFile = chooseBestFile(files, episode);
+  const bestFile = chooseBestFile(files, numericEpisode);
   if (!bestFile) {
     throw new Error("No usable subtitle file was returned by Jimaku.");
   }
@@ -69,7 +104,7 @@ async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId })
       entryId: entry.id,
       entryName: entry.name || entry.english_name || title,
       anilistId: resolvedAniListId,
-      episode,
+      episode: numericEpisode,
       fileName: getFileName(bestFile)
     }
   }, { frameId: TOP_FRAME_ID });
@@ -77,6 +112,20 @@ async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId })
   if (response && response.ok === false) {
     throw new Error(response.error || "The page rejected the subtitles.");
   }
+
+  const pageMetadata = options.pageMetadata || await getPageMetadata(tabId);
+  await saveAutoLoadContext(tabId, {
+    apiKey,
+    title: title || entry.name || entry.english_name || "",
+    anilistId: resolvedAniListId,
+    entryId: entry.id,
+    entryName: entry.name || entry.english_name || title || "Jimaku",
+    pageTitle: pageMetadata?.title || "",
+    pageUrl: pageMetadata?.url || "",
+    lastAttemptedEpisode: numericEpisode,
+    lastAttemptedAt: Date.now(),
+    lastLoadedEpisode: numericEpisode
+  });
 
   return {
     anilistId: resolvedAniListId,
@@ -89,6 +138,103 @@ async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId })
       usedResolvedAniList: !anilistId && !!aniListMatch?.id
     })
   };
+}
+
+async function maybeAutoLoadForTab(tabId, payload = {}) {
+  const context = await getAutoLoadContext(tabId);
+  if (!context?.apiKey || !context?.entryId) {
+    return { skipped: "no-context" };
+  }
+
+  const episode = Number(payload.episode);
+  if (!Number.isFinite(episode) || episode < 1) {
+    return { skipped: "invalid-episode" };
+  }
+
+  if (episode === Number(context.lastLoadedEpisode)) {
+    return { skipped: "already-loaded" };
+  }
+
+  const attemptedRecently =
+    episode === Number(context.lastAttemptedEpisode) &&
+    Date.now() - Number(context.lastAttemptedAt || 0) < AUTO_LOAD_RETRY_COOLDOWN_MS;
+  if (attemptedRecently) {
+    return { skipped: "cooldown" };
+  }
+
+  if (!titlesLookRelated(payload.title, context.pageTitle || context.title || context.entryName)) {
+    return { skipped: "title-mismatch" };
+  }
+
+  await saveAutoLoadContext(tabId, {
+    ...context,
+    pageTitle: payload.title || context.pageTitle || "",
+    pageUrl: payload.url || context.pageUrl || "",
+    lastAttemptedEpisode: episode,
+    lastAttemptedAt: Date.now()
+  });
+
+  try {
+    const result = await loadSubtitlesForTab(tabId, {
+      apiKey: context.apiKey,
+      title: context.title || payload.title || context.entryName || "",
+      episode,
+      anilistId: context.anilistId || null,
+      entryId: context.entryId,
+      entryName: context.entryName || context.title || ""
+    }, {
+      pageMetadata: {
+        title: payload.title || context.pageTitle || "",
+        episode,
+        url: payload.url || context.pageUrl || ""
+      }
+    });
+
+    return { autoLoaded: true, ...result };
+  } catch (error) {
+    await saveAutoLoadContext(tabId, {
+      ...context,
+      pageTitle: payload.title || context.pageTitle || "",
+      pageUrl: payload.url || context.pageUrl || "",
+      lastAttemptedEpisode: episode,
+      lastAttemptedAt: Date.now()
+    });
+    throw error;
+  }
+}
+
+async function disableAutoLoadForTab(tabId) {
+  if (!tabId) return;
+  await chrome.storage.session.remove(getAutoLoadSessionKey(tabId));
+}
+
+async function getPageMetadata(tabId) {
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { type: "AUTO_DETECT" }, { frameId: TOP_FRAME_ID });
+    return response || null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function getAutoLoadSessionKey(tabId) {
+  return `${AUTO_LOAD_SESSION_PREFIX}${tabId}`;
+}
+
+async function getAutoLoadContext(tabId) {
+  const key = getAutoLoadSessionKey(tabId);
+  const stored = await chrome.storage.session.get(key);
+  return stored?.[key] || null;
+}
+
+async function saveAutoLoadContext(tabId, context) {
+  const key = getAutoLoadSessionKey(tabId);
+  await chrome.storage.session.set({
+    [key]: {
+      ...context,
+      updatedAt: Date.now()
+    }
+  });
 }
 
 function formatLoadMessage({ fileName, entryName, anilistId, anilistTitle, usedResolvedAniList }) {
@@ -361,6 +507,18 @@ function getFileName(file) {
 
 function getAniListPreferredTitle(item) {
   return item?.title?.english || item?.title?.romaji || item?.title?.userPreferred || item?.title?.native || null;
+}
+
+function titlesLookRelated(left, right) {
+  const a = normalizeTitle(left || "");
+  const b = normalizeTitle(right || "");
+  if (!a || !b) return true;
+  if (a === b || a.includes(b) || b.includes(a)) return true;
+
+  const aTokens = a.split(" ").filter((token) => token.length > 2);
+  const bTokenSet = new Set(b.split(" ").filter((token) => token.length > 2));
+  const shared = aTokens.filter((token) => bTokenSet.has(token));
+  return shared.length >= Math.min(2, aTokens.length, bTokenSet.size);
 }
 
 function normalizeTitle(value) {

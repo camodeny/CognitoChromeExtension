@@ -32,6 +32,37 @@
   display: none;
 }
 
+#jimaku-overlay-notice {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  max-width: min(60%, 460px);
+  padding: 10px 14px;
+  font:
+    600 12px/1.4 "SF Pro Text",
+    "Segoe UI",
+    sans-serif;
+  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  border-radius: 999px;
+  box-shadow: 0 14px 30px rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  transform: translateY(-8px);
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+#jimaku-overlay-notice.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
 #jimaku-overlay-caption {
   position: absolute;
   left: 50%;

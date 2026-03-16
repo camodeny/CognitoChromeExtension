@@ -7,6 +7,7 @@ let overlayState = {
   mountTargetEl: null,
   layoutEl: null,
   root: null,
+  noticeEl: null,
   captionEl: null,
   sidebarEl: null,
   headerTitleEl: null,
@@ -23,7 +24,8 @@ let overlayState = {
   mutationObserver: null,
   remotePlayback: { currentTime: 0, paused: true, seenAt: 0 },
   renderSignature: "",
-  captionSignature: ""
+  captionSignature: "",
+  noticeTimerId: null
 };
 
 const FRAME_HEARTBEAT_MS = 250;
@@ -33,6 +35,11 @@ const SIDEBAR_MAX_WIDTH_PX = 360;
 const SIDEBAR_GAP_PX = 12;
 const SIDEBAR_CONTEXT_BEFORE = 2;
 const SIDEBAR_CONTEXT_AFTER = 4;
+const PAGE_METADATA_POLL_MS = 2000;
+
+let pageMetadataLastSignature = "";
+let pageMetadataPollId = null;
+let pageMetadataReportTimerId = null;
 
 window.addEventListener("message", (event) => {
   if (window !== window.top) return;
@@ -54,6 +61,8 @@ window.addEventListener("message", (event) => {
 
 if (window !== window.top) {
   startChildFrameHeartbeat();
+} else {
+  startPageMetadataTracking();
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -73,6 +82,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         mountOverlay(target);
         overlayState.cues = parseSubtitleText(message.subtitlesText || "");
         updateOverlayHeader();
+        showLoadNotice(buildLoadNoticeMessage(overlayState.meta));
         overlayState.renderSignature = "";
         startLoop();
         sendResponse({ ok: true });
@@ -146,6 +156,7 @@ function autoDetectMetadata() {
   return {
     title,
     episode,
+    url: location.href,
     hasVideo: !!video || !!iframe,
     message: `Detected${title ? ` title: ${title}` : ""}${episode ? `, episode: ${episode}` : ""}${video ? ", video player found" : iframe ? ", iframe player found" : ", video player not found yet"}`
   };
@@ -180,7 +191,8 @@ function cleanDetectedTitle(raw) {
     .trim();
 }
 
-function detectEpisode() {
+function detectEpisode(options = {}) {
+  const includeBodyText = options.includeBodyText !== false;
   const structuredEpisode = detectEpisodeFromStructuredData();
   if (structuredEpisode) return structuredEpisode;
 
@@ -191,9 +203,11 @@ function detectEpisode() {
     document.querySelector("meta[name='twitter:description']")?.content,
     document.querySelector("meta[name='description']")?.content,
     document.title,
-    document.querySelector("h1")?.textContent,
-    document.body?.innerText?.slice(0, 5000) || ""
+    document.querySelector("h1")?.textContent
   ].filter(Boolean);
+  if (includeBodyText) {
+    titleSources.push(document.body?.innerText?.slice(0, 5000) || "");
+  }
 
   const urlSources = [location.pathname, location.search, location.hash].filter(Boolean);
   const sources = [...titleSources, ...urlSources];
@@ -341,6 +355,60 @@ function startChildFrameHeartbeat() {
 
   document.addEventListener("visibilitychange", tick, { passive: true });
   window.addEventListener("resize", tick, { passive: true });
+}
+
+function startPageMetadataTracking() {
+  if (pageMetadataPollId) return;
+
+  const scheduleReport = () => {
+    window.clearTimeout(pageMetadataReportTimerId);
+    pageMetadataReportTimerId = window.setTimeout(reportPageMetadataIfChanged, 150);
+  };
+
+  const wrapHistoryMethod = (methodName) => {
+    const original = history[methodName];
+    if (typeof original !== "function") return;
+    history[methodName] = function patchedHistoryMethod(...args) {
+      const result = original.apply(this, args);
+      scheduleReport();
+      return result;
+    };
+  };
+
+  wrapHistoryMethod("pushState");
+  wrapHistoryMethod("replaceState");
+
+  window.addEventListener("popstate", scheduleReport, { passive: true });
+  window.addEventListener("hashchange", scheduleReport, { passive: true });
+  window.addEventListener("load", scheduleReport, { passive: true });
+  document.addEventListener("visibilitychange", scheduleReport, { passive: true });
+
+  pageMetadataPollId = window.setInterval(reportPageMetadataIfChanged, PAGE_METADATA_POLL_MS);
+  scheduleReport();
+}
+
+function reportPageMetadataIfChanged() {
+  const title = detectTitle();
+  const episode = detectEpisode({ includeBodyText: false });
+  const signature = `${location.href}\n${title}\n${episode}`;
+  if (!episode || signature === pageMetadataLastSignature) {
+    return;
+  }
+
+  pageMetadataLastSignature = signature;
+  const pending = chrome.runtime.sendMessage({
+    type: "PAGE_METADATA_CHANGED",
+    payload: {
+      title,
+      episode,
+      url: location.href
+    }
+  });
+  if (pending?.catch) {
+    pending.catch(() => {
+      // Ignore extension shutdown / transient runtime errors.
+    });
+  }
 }
 
 function collectVideos(root, seen = new Set()) {
@@ -631,6 +699,9 @@ function mountOverlay(target) {
   const root = document.createElement("div");
   root.id = "jimaku-overlay-root";
 
+  const noticeEl = document.createElement("div");
+  noticeEl.id = "jimaku-overlay-notice";
+
   const captionEl = document.createElement("div");
   captionEl.id = "jimaku-overlay-caption";
 
@@ -653,6 +724,7 @@ function mountOverlay(target) {
   headerEl.appendChild(headerMetaEl);
   sidebarEl.appendChild(headerEl);
   sidebarEl.appendChild(listEl);
+  root.appendChild(noticeEl);
   root.appendChild(captionEl);
   const mountStyleSnapshot = snapshotInlineStyle(mountTarget);
   applyMountedTargetStyles(mountTarget);
@@ -664,6 +736,7 @@ function mountOverlay(target) {
   overlayState.mountTargetEl = mountTarget;
   overlayState.layoutEl = mountTarget;
   overlayState.root = root;
+  overlayState.noticeEl = noticeEl;
   overlayState.captionEl = captionEl;
   overlayState.sidebarEl = sidebarEl;
   overlayState.headerTitleEl = headerTitleEl;
@@ -697,8 +770,16 @@ function teardownMountedLayout() {
   if (overlayState.captionEl) {
     overlayState.captionEl.textContent = "";
   }
+  if (overlayState.noticeEl) {
+    overlayState.noticeEl.textContent = "";
+    overlayState.noticeEl.classList.remove("visible");
+  }
   if (overlayState.listEl) {
     overlayState.listEl.replaceChildren();
+  }
+  if (overlayState.noticeTimerId) {
+    window.clearTimeout(overlayState.noticeTimerId);
+    overlayState.noticeTimerId = null;
   }
 
   const {
@@ -725,6 +806,7 @@ function teardownMountedLayout() {
   overlayState.mountTargetEl = null;
   overlayState.layoutEl = null;
   overlayState.root = null;
+  overlayState.noticeEl = null;
   overlayState.captionEl = null;
   overlayState.sidebarEl = null;
   overlayState.headerTitleEl = null;
@@ -890,6 +972,10 @@ function clearOverlay(removeNode = true) {
   overlayState.cues = [];
   overlayState.hidden = false;
   overlayState.sidebarOpen = false;
+  if (overlayState.noticeTimerId) {
+    window.clearTimeout(overlayState.noticeTimerId);
+    overlayState.noticeTimerId = null;
+  }
   if (removeNode) {
     teardownMountedLayout();
     overlayState.video = null;
@@ -897,6 +983,39 @@ function clearOverlay(removeNode = true) {
   }
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
+}
+
+function buildLoadNoticeMessage(meta) {
+  if (!meta) return "Subtitles loaded.";
+
+  const parts = [];
+  if (meta.entryName) {
+    parts.push(meta.entryName);
+  }
+  if (meta.episode) {
+    parts.push(`Episode ${meta.episode}`);
+  }
+  if (meta.fileName) {
+    parts.push(meta.fileName);
+  }
+
+  return parts.length ? `Loaded ${parts.join(" • ")}` : "Subtitles loaded.";
+}
+
+function showLoadNotice(message) {
+  const { noticeEl } = overlayState;
+  if (!noticeEl || !message) return;
+
+  if (overlayState.noticeTimerId) {
+    window.clearTimeout(overlayState.noticeTimerId);
+  }
+
+  noticeEl.textContent = message;
+  noticeEl.classList.add("visible");
+  overlayState.noticeTimerId = window.setTimeout(() => {
+    noticeEl.classList.remove("visible");
+    overlayState.noticeTimerId = null;
+  }, 3200);
 }
 
 function updateOverlayHeader() {

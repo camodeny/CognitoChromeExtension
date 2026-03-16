@@ -203,9 +203,16 @@ async function toggleOverlay() {
 
 async function clearOverlay() {
   try {
+    const tab = await getActiveTab();
     const response = await sendToTab("CLEAR_SUBTITLES", {}, { frameId: TOP_FRAME_ID });
     if (!response?.ok) {
       throw new Error(response?.error || "Unknown error");
+    }
+    if (tab?.id) {
+      await chrome.runtime.sendMessage({
+        type: "DISABLE_AUTO_LOAD_FOR_TAB",
+        tabId: tab.id
+      });
     }
     syncControlLabels(response);
     setStatus("Overlay cleared.");
