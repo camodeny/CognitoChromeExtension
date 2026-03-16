@@ -1,0 +1,377 @@
+const API_BASE = "https://jimaku.cc";
+const ANILIST_API = "https://graphql.anilist.co";
+const TOP_FRAME_ID = 0;
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === "LOAD_SUBTITLES_FOR_TAB") {
+    loadSubtitlesForTab(message.tabId, message.payload)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+});
+
+function isInjectableUrl(url = "") {
+  return /^https?:/i.test(url);
+}
+
+async function ensureContentScript(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab?.id) {
+    throw new Error("Target tab not found.");
+  }
+  if (!isInjectableUrl(tab.url)) {
+    throw new Error("This page does not allow extension injection. Open a normal website with a video player.");
+  }
+
+  try {
+    await chrome.scripting.insertCSS({
+      target: { tabId, allFrames: true },
+      files: ["content.css"]
+    });
+  } catch (error) {
+    // Ignore duplicate insertion issues.
+  }
+
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ["content.js"]
+  });
+}
+
+async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId }) {
+  await ensureContentScript(tabId);
+
+  const aniListMatch = await resolveAniListMatch(title, anilistId);
+  const resolvedAniListId = aniListMatch?.id || anilistId || null;
+  const entry = await findEntry(apiKey, { title, anilistId: resolvedAniListId });
+  if (!entry?.id) {
+    throw new Error("No matching Jimaku entry found.");
+  }
+
+  const files = await getFiles(apiKey, entry.id, episode);
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error(`No subtitle files found for episode ${episode}.`);
+  }
+
+  const bestFile = chooseBestFile(files, episode);
+  if (!bestFile) {
+    throw new Error("No usable subtitle file was returned by Jimaku.");
+  }
+
+  const text = await downloadSubtitle(apiKey, entry.id, bestFile);
+
+  const response = await chrome.tabs.sendMessage(tabId, {
+    type: "SET_SUBTITLES",
+    subtitlesText: text,
+    fileName: getFileName(bestFile),
+    sourceMeta: {
+      entryId: entry.id,
+      entryName: entry.name || entry.english_name || title,
+      anilistId: resolvedAniListId,
+      episode,
+      fileName: getFileName(bestFile)
+    }
+  }, { frameId: TOP_FRAME_ID });
+
+  if (response && response.ok === false) {
+    throw new Error(response.error || "The page rejected the subtitles.");
+  }
+
+  return {
+    anilistId: resolvedAniListId,
+    anilistTitle: aniListMatch?.preferredTitle || null,
+    message: formatLoadMessage({
+      fileName: getFileName(bestFile),
+      entryName: entry.name || entry.english_name || "Jimaku",
+      anilistId: resolvedAniListId,
+      anilistTitle: aniListMatch?.preferredTitle || null,
+      usedResolvedAniList: !anilistId && !!aniListMatch?.id
+    })
+  };
+}
+
+function formatLoadMessage({ fileName, entryName, anilistId, anilistTitle, usedResolvedAniList }) {
+  const parts = [];
+  if (usedResolvedAniList && anilistId) {
+    parts.push(`Resolved AniList ${anilistId}${anilistTitle ? ` (${anilistTitle})` : ""}.`);
+  }
+  parts.push(`Loaded ${fileName} from ${entryName}.`);
+  return parts.join(" ");
+}
+
+async function fetchJson(url, apiKey) {
+  let response = await fetch(url, {
+    headers: { Authorization: apiKey }
+  });
+
+  if (response.status === 401 || response.status === 403) {
+    response = await fetch(url, {
+      headers: { Authorization: `Bearer ${apiKey}` }
+    });
+  }
+
+  if (!response.ok) {
+    throw new Error(`Jimaku request failed (${response.status})`);
+  }
+
+  return response.json();
+}
+
+async function fetchText(url, apiKey) {
+  let response = await fetch(url, {
+    headers: { Authorization: apiKey }
+  });
+
+  if (response.status === 401 || response.status === 403) {
+    response = await fetch(url, {
+      headers: { Authorization: `Bearer ${apiKey}` }
+    });
+  }
+
+  if (!response.ok) {
+    throw new Error(`Subtitle download failed (${response.status})`);
+  }
+
+  return response.text();
+}
+
+async function resolveAniListMatch(title, explicitAniListId) {
+  if (explicitAniListId) {
+    return {
+      id: Number(explicitAniListId),
+      preferredTitle: null
+    };
+  }
+  if (!title) {
+    return null;
+  }
+
+  const searchTerms = buildAniListSearchTerms(title);
+  for (const search of searchTerms) {
+    try {
+      const items = await searchAniList(search);
+      if (!items.length) continue;
+      const match = rankAniListMedia(items, title)[0];
+      if (match?.id) {
+        return {
+          id: Number(match.id),
+          preferredTitle: getAniListPreferredTitle(match)
+        };
+      }
+    } catch (error) {
+      // Fall back to a title-only Jimaku search if AniList is unavailable.
+    }
+  }
+
+  return null;
+}
+
+function buildAniListSearchTerms(title) {
+  const raw = String(title || "").trim();
+  const variants = [
+    raw,
+    raw.replace(/\s*[:|-]\s*season\s*\d+\b.*$/i, ""),
+    raw.replace(/\s+\d+(?:st|nd|rd|th)\s+season\b.*$/i, ""),
+    raw.replace(/\bseason\s*\d+\b.*$/i, "")
+  ];
+
+  return [...new Set(variants.map((value) => value.trim()).filter(Boolean))];
+}
+
+async function searchAniList(search) {
+  const query = `
+    query ($search: String) {
+      Page(perPage: 8) {
+        media(search: $search, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
+          id
+          format
+          status
+          seasonYear
+          episodes
+          title {
+            romaji
+            english
+            native
+            userPreferred
+          }
+          synonyms
+        }
+      }
+    }
+  `;
+
+  const response = await fetch(ANILIST_API, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json"
+    },
+    body: JSON.stringify({
+      query,
+      variables: { search }
+    })
+  });
+
+  if (!response.ok) {
+    throw new Error(`AniList request failed (${response.status})`);
+  }
+
+  const data = await response.json();
+  if (Array.isArray(data?.errors) && data.errors.length) {
+    throw new Error(data.errors[0]?.message || "AniList returned an error.");
+  }
+
+  return Array.isArray(data?.data?.Page?.media) ? data.data.Page.media : [];
+}
+
+async function findEntry(apiKey, { title, anilistId }) {
+  const attempts = [];
+
+  if (anilistId) {
+    attempts.push(`${API_BASE}/api/entries/search?anilist_id=${encodeURIComponent(anilistId)}`);
+  }
+  if (title) {
+    attempts.push(`${API_BASE}/api/entries/search?query=${encodeURIComponent(title)}`);
+    attempts.push(`${API_BASE}/api/entries/search?q=${encodeURIComponent(title)}`);
+  }
+
+  for (const url of attempts) {
+    try {
+      const data = await fetchJson(url, apiKey);
+      const items = normalizeToArray(data);
+      if (!items.length) continue;
+      return rankEntries(items, title, anilistId)[0] || null;
+    } catch (error) {
+      // continue to next shape / param fallback
+    }
+  }
+
+  return null;
+}
+
+async function getFiles(apiKey, entryId, episode) {
+  const url = `${API_BASE}/api/entries/${encodeURIComponent(entryId)}/files?episode=${encodeURIComponent(episode)}`;
+  const data = await fetchJson(url, apiKey);
+  return normalizeToArray(data);
+}
+
+async function downloadSubtitle(apiKey, entryId, file) {
+  const fileName = getFileName(file);
+  const candidates = [
+    `${API_BASE}/entry/${encodeURIComponent(entryId)}/download/${encodeURIComponent(fileName)}`,
+    `${API_BASE}/api/entries/${encodeURIComponent(entryId)}/download/${encodeURIComponent(fileName)}`
+  ];
+
+  for (const url of candidates) {
+    try {
+      const text = await fetchText(url, apiKey);
+      if (text && text.length > 20) {
+        return text;
+      }
+    } catch (error) {
+      // try next candidate
+    }
+  }
+
+  throw new Error("Unable to download subtitle text from Jimaku.");
+}
+
+function normalizeToArray(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.entries)) return data.entries;
+  if (data?.id) return [data];
+  return [];
+}
+
+function rankEntries(entries, title, anilistId) {
+  const query = normalizeTitle(title || "");
+  return [...entries]
+    .map((entry) => {
+      let score = 0;
+      if (anilistId && Number(entry.anilist_id) === Number(anilistId)) score += 1000;
+      const names = [entry.name, entry.english_name, entry.japanese_name].filter(Boolean).map(normalizeTitle);
+      for (const name of names) {
+        if (query && name === query) score += 100;
+        if (query && name.includes(query)) score += 30;
+      }
+      if (entry.movie) score -= 5;
+      return { entry, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.entry);
+}
+
+function rankAniListMedia(items, title) {
+  const query = normalizeTitle(title || "");
+  return [...items]
+    .map((item) => {
+      let score = 0;
+      const names = [
+        item.title?.userPreferred,
+        item.title?.english,
+        item.title?.romaji,
+        item.title?.native,
+        ...(Array.isArray(item.synonyms) ? item.synonyms : [])
+      ]
+        .filter(Boolean)
+        .map(normalizeTitle);
+
+      for (const name of names) {
+        if (query && name === query) score += 150;
+        if (query && (name.startsWith(query) || query.startsWith(name))) score += 60;
+        if (query && name.includes(query)) score += 25;
+      }
+
+      if (item.format === "TV") score += 20;
+      if (item.format === "TV_SHORT") score += 10;
+      if (["MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC"].includes(item.format)) score -= 10;
+      if (item.status === "RELEASING") score += 5;
+
+      return { item, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.item);
+}
+
+function chooseBestFile(files, episode) {
+  return [...files]
+    .filter((file) => /\.(ass|ssa|srt|vtt)$/i.test(getFileName(file)))
+    .sort((a, b) => scoreFile(b, episode) - scoreFile(a, episode))[0] || null;
+}
+
+function scoreFile(file, episode) {
+  const name = getFileName(file).toLowerCase();
+  let score = 0;
+  if (/\.ass$/i.test(name)) score += 30;
+  if (/\.ssa$/i.test(name)) score += 25;
+  if (/\.srt$/i.test(name)) score += 20;
+  if (/\.vtt$/i.test(name)) score += 10;
+  if (/(\[jpn\]|japanese|日本語|jp sub)/i.test(name)) score += 20;
+  if (/(chs|cht|eng|dual|multi|bilingual|简中|繁中|english)/i.test(name)) score -= 15;
+  if (new RegExp(`(^|[^0-9])${String(episode).padStart(2, "0")}(?![0-9])`).test(name)) score += 12;
+  if (/linebreak/i.test(name)) score += 5;
+  return score;
+}
+
+function getFileName(file) {
+  return file.name || file.filename || file.file_name || file.path || "subtitle.ass";
+}
+
+function getAniListPreferredTitle(item) {
+  return item?.title?.english || item?.title?.romaji || item?.title?.userPreferred || item?.title?.native || null;
+}
+
+function normalizeTitle(value) {
+  return String(value)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\(\d{4}\)/g, "")
+    .replace(/\b\d{4}\b/g, "")
+    .replace(/['’]/gu, "")
+    .replace(/[._-]+/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}

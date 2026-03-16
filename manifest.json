@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Jimaku Stream Overlay",
+  "version": "0.1.1",
+  "description": "Search Jimaku.cc for subtitles and overlay them on HTML5 video streams.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://jimaku.cc/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Jimaku Stream Overlay"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

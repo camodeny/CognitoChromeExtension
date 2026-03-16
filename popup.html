@@ -1,0 +1,112 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Jimaku Stream Overlay</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        width: 340px;
+        margin: 0;
+        padding: 12px;
+        color: #111827;
+        background: #f9fafb;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0 0 10px;
+      }
+      .row { margin-bottom: 10px; }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 8px;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        background: white;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      button {
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 12px;
+        cursor: pointer;
+        background: #111827;
+        color: white;
+        font-weight: 600;
+      }
+      button.secondary {
+        background: #e5e7eb;
+        color: #111827;
+      }
+      .buttons {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      #status {
+        margin-top: 10px;
+        font-size: 12px;
+        min-height: 18px;
+        color: #374151;
+      }
+      .hint {
+        font-size: 11px;
+        color: #6b7280;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Jimaku Stream Overlay</h1>
+
+    <div class="row">
+      <label for="apiKey">Jimaku API key</label>
+      <input id="apiKey" type="password" placeholder="Paste your Jimaku API key" />
+    </div>
+
+    <div class="row">
+      <label for="title">Anime title</label>
+      <input id="title" type="text" placeholder="Detected from page title when possible" />
+    </div>
+
+    <div class="grid row">
+      <div>
+        <label for="episode">Episode</label>
+        <input id="episode" type="number" min="1" step="1" placeholder="1" />
+      </div>
+      <div>
+        <label for="anilistId">AniList ID (optional)</label>
+        <input id="anilistId" type="number" min="1" step="1" placeholder="164212" />
+      </div>
+    </div>
+
+    <div class="buttons">
+      <button id="detectBtn" class="secondary">Auto detect</button>
+      <button id="loadBtn">Load subtitles</button>
+    </div>
+
+    <div class="buttons">
+      <button id="toggleBtn" class="secondary">Toggle overlay</button>
+      <button id="clearBtn" class="secondary">Clear</button>
+    </div>
+
+    <div id="status"></div>
+    <p class="hint">
+      Works with HTML5 video elements. ASS/SSA and SRT are supported, but ASS styling is simplified to plain timed text.
+    </p>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
