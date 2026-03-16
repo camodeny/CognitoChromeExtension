@@ -427,11 +427,15 @@ function applyMountedTargetStyles(element) {
 }
 
 function syncMountedTargetLayout() {
-  const { layoutEl } = overlayState;
+  const { layoutEl, sidebarEl } = overlayState;
   if (!layoutEl) return;
 
   const sidebarVisible = overlayState.sidebarOpen && !overlayState.hidden;
   layoutEl.dataset.sidebarOpen = sidebarVisible ? "true" : "false";
+  if (sidebarEl) {
+    sidebarEl.style.display = sidebarVisible ? "" : "none";
+    sidebarEl.setAttribute("aria-hidden", sidebarVisible ? "false" : "true");
+  }
 
   if (sidebarVisible) {
     layoutEl.style.display = "grid";
