@@ -4,19 +4,35 @@ if (!globalThis.__jimakuOverlayInitialized) {
 let overlayState = {
   video: null,
   anchorEl: null,
+  mountTargetEl: null,
+  layoutEl: null,
   root: null,
-  textEl: null,
+  captionEl: null,
+  sidebarEl: null,
+  headerTitleEl: null,
+  headerMetaEl: null,
+  listEl: null,
+  mountStyleSnapshot: null,
+  mountNaturalWidth: 0,
   cues: [],
   rafId: null,
   hidden: false,
+  sidebarOpen: false,
   meta: null,
   resizeObserver: null,
   mutationObserver: null,
-  remotePlayback: { currentTime: 0, paused: true, seenAt: 0 }
+  remotePlayback: { currentTime: 0, paused: true, seenAt: 0 },
+  renderSignature: "",
+  captionSignature: ""
 };
 
 const FRAME_HEARTBEAT_MS = 250;
 const CHILD_TIME_MESSAGE = "JIMAKU_CHILD_TIME";
+const SIDEBAR_MIN_WIDTH_PX = 260;
+const SIDEBAR_MAX_WIDTH_PX = 360;
+const SIDEBAR_GAP_PX = 12;
+const SIDEBAR_CONTEXT_BEFORE = 2;
+const SIDEBAR_CONTEXT_AFTER = 4;
 
 window.addEventListener("message", (event) => {
   if (window !== window.top) return;
@@ -52,9 +68,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!target) {
           throw new Error("No supported video target found on this page yet.");
         }
+        overlayState.meta = message.sourceMeta || null;
+        overlayState.hidden = false;
         mountOverlay(target);
         overlayState.cues = parseSubtitleText(message.subtitlesText || "");
-        overlayState.meta = message.sourceMeta || null;
+        updateOverlayHeader();
+        overlayState.renderSignature = "";
         startLoop();
         sendResponse({ ok: true });
       })
@@ -64,25 +83,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "GET_OVERLAY_STATE") {
+    sendResponse(buildOverlayStateResponse());
+    return;
+  }
+
+  if (message.type === "TOGGLE_SIDEBAR") {
+    waitForPlayableTarget(5000)
+      .then((target) => {
+        if (!overlayState.root && !target) {
+          throw new Error("No supported video target found on this page yet.");
+        }
+        if (!overlayState.root && target) {
+          mountOverlay(target);
+        }
+        overlayState.sidebarOpen = !overlayState.sidebarOpen;
+        if (overlayState.sidebarOpen) {
+          overlayState.hidden = false;
+        }
+        updateSidebarVisibility();
+        positionOverlay();
+        sendResponse(buildOverlayStateResponse());
+      })
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message.type === "TOGGLE_OVERLAY") {
     waitForPlayableTarget(5000)
       .then((target) => {
+        if (!overlayState.root && !target) {
+          throw new Error("No supported video target found on this page yet.");
+        }
         if (!overlayState.root && target) {
           mountOverlay(target);
         }
         overlayState.hidden = !overlayState.hidden;
-        if (overlayState.root) {
-          overlayState.root.classList.toggle("hidden", overlayState.hidden);
+        if (overlayState.hidden) {
+          overlayState.sidebarOpen = false;
         }
-        sendResponse({ ok: true });
+        updateSidebarVisibility();
+        positionOverlay();
+        sendResponse(buildOverlayStateResponse());
       })
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 
   if (message.type === "CLEAR_SUBTITLES") {
+    overlayState.meta = null;
     clearOverlay();
-    sendResponse({ ok: true });
+    sendResponse(buildOverlayStateResponse());
     return;
   }
 });
@@ -349,6 +400,108 @@ function safeRect(video) {
   }
 }
 
+function isOverlayNode(node) {
+  return !!(node && node.nodeType === Node.ELEMENT_NODE && node.id && String(node.id).startsWith("jimaku-overlay-"));
+}
+
+function snapshotInlineStyle(element) {
+  return element.getAttribute("style");
+}
+
+function restoreInlineStyle(element, snapshot) {
+  if (!element) return;
+  if (snapshot == null) {
+    element.removeAttribute("style");
+    return;
+  }
+  element.setAttribute("style", snapshot);
+}
+
+function applyMountedTargetStyles(element) {
+  if (!element) return;
+  element.dataset.jimakuOverlayHost = "true";
+  element.style.position = "relative";
+  element.style.boxSizing = "border-box";
+  element.style.isolation = "isolate";
+  element.style.overflow = "visible";
+}
+
+function syncMountedTargetLayout() {
+  const { layoutEl } = overlayState;
+  if (!layoutEl) return;
+
+  const sidebarVisible = overlayState.sidebarOpen && !overlayState.hidden;
+  layoutEl.dataset.sidebarOpen = sidebarVisible ? "true" : "false";
+
+  if (sidebarVisible) {
+    layoutEl.style.display = "grid";
+    layoutEl.style.gridAutoRows = "minmax(0, auto)";
+    layoutEl.style.alignItems = "stretch";
+    layoutEl.style.justifyItems = "stretch";
+    layoutEl.style.minWidth = "0";
+    layoutEl.style.maxWidth = "100%";
+    return;
+  }
+
+  layoutEl.style.display = "";
+  layoutEl.style.gridTemplateColumns = "";
+  layoutEl.style.gridAutoRows = "";
+  layoutEl.style.alignItems = "";
+  layoutEl.style.justifyItems = "";
+  layoutEl.style.minWidth = "";
+  layoutEl.style.maxWidth = "";
+  layoutEl.style.columnGap = "";
+}
+
+function findMountTarget(anchor) {
+  if (!anchor) return null;
+
+  const start = anchor instanceof HTMLVideoElement || anchor instanceof HTMLIFrameElement
+    ? anchor.parentElement
+    : anchor;
+  if (!start) return null;
+
+  const anchorRect = safeRect(anchor);
+  let best = start;
+  let current = start.parentElement;
+  let depth = 0;
+
+  while (current && depth < 4) {
+    if (current === document.body || current === document.documentElement || isOverlayNode(current)) {
+      break;
+    }
+
+    const rect = safeRect(current);
+    const widthClose = Math.abs(rect.width - anchorRect.width) <= Math.max(24, anchorRect.width * 0.08);
+    const heightClose = Math.abs(rect.height - anchorRect.height) <= Math.max(24, anchorRect.height * 0.08);
+
+    if (!widthClose || !heightClose) {
+      break;
+    }
+
+    best = current;
+    current = current.parentElement;
+    depth += 1;
+  }
+
+  return best;
+}
+
+function inManagedFullscreen() {
+  const fullscreenEl = document.fullscreenElement;
+  return !!(fullscreenEl && overlayState.layoutEl && fullscreenEl.contains(overlayState.layoutEl));
+}
+
+function buildOverlayStateResponse() {
+  return {
+    ok: true,
+    hidden: overlayState.hidden,
+    sidebarOpen: overlayState.sidebarOpen,
+    hasOverlay: !!overlayState.root,
+    hasSubtitles: overlayState.cues.length > 0
+  };
+}
+
 function waitForVideo(timeoutMs = 10000) {
   const existing = findVideo();
   if (existing) return Promise.resolve(existing);
@@ -447,31 +600,136 @@ function mountOverlay(target) {
     throw new Error("No supported player target found.");
   }
 
-  if (overlayState.anchorEl === anchor && overlayState.root && overlayState.textEl) {
+  const mountTarget = findMountTarget(anchor);
+  if (!mountTarget?.parentNode) {
+    throw new Error("Unable to attach the sidebar to the player container.");
+  }
+
+  if (
+    overlayState.anchorEl === anchor &&
+    overlayState.mountTargetEl === mountTarget &&
+    overlayState.layoutEl &&
+    overlayState.root &&
+    overlayState.listEl &&
+    overlayState.captionEl
+  ) {
     overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
+    updateOverlayHeader();
+    updateSidebarVisibility();
     attachOverlayObservers(anchor);
     positionOverlay();
     return;
   }
 
-  clearOverlay(false);
+  teardownMountedLayout();
 
+  const mountRect = safeRect(mountTarget);
   const root = document.createElement("div");
   root.id = "jimaku-overlay-root";
 
-  const textEl = document.createElement("div");
-  textEl.id = "jimaku-overlay-text";
-  root.appendChild(textEl);
+  const captionEl = document.createElement("div");
+  captionEl.id = "jimaku-overlay-caption";
 
-  document.documentElement.appendChild(root);
+  const sidebarEl = document.createElement("section");
+  sidebarEl.id = "jimaku-overlay-sidebar";
+
+  const headerEl = document.createElement("header");
+  headerEl.id = "jimaku-overlay-header";
+
+  const headerTitleEl = document.createElement("div");
+  headerTitleEl.id = "jimaku-overlay-title";
+
+  const headerMetaEl = document.createElement("div");
+  headerMetaEl.id = "jimaku-overlay-meta";
+
+  const listEl = document.createElement("div");
+  listEl.id = "jimaku-overlay-list";
+
+  headerEl.appendChild(headerTitleEl);
+  headerEl.appendChild(headerMetaEl);
+  sidebarEl.appendChild(headerEl);
+  sidebarEl.appendChild(listEl);
+  root.appendChild(captionEl);
+  const mountStyleSnapshot = snapshotInlineStyle(mountTarget);
+  applyMountedTargetStyles(mountTarget);
+  mountTarget.appendChild(sidebarEl);
+  mountTarget.appendChild(root);
 
   overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
   overlayState.anchorEl = anchor;
+  overlayState.mountTargetEl = mountTarget;
+  overlayState.layoutEl = mountTarget;
   overlayState.root = root;
-  overlayState.textEl = textEl;
+  overlayState.captionEl = captionEl;
+  overlayState.sidebarEl = sidebarEl;
+  overlayState.headerTitleEl = headerTitleEl;
+  overlayState.headerMetaEl = headerMetaEl;
+  overlayState.listEl = listEl;
+  overlayState.mountStyleSnapshot = mountStyleSnapshot;
+  overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
+  overlayState.renderSignature = "";
+  overlayState.captionSignature = "";
 
+  updateOverlayHeader();
+  updateSidebarVisibility();
   attachOverlayObservers(anchor);
   positionOverlay();
+}
+
+function teardownMountedLayout() {
+  window.removeEventListener("resize", positionOverlay);
+  window.removeEventListener("scroll", positionOverlay, true);
+  document.removeEventListener("fullscreenchange", positionOverlay);
+
+  if (overlayState.resizeObserver) {
+    overlayState.resizeObserver.disconnect();
+    overlayState.resizeObserver = null;
+  }
+  if (overlayState.mutationObserver) {
+    overlayState.mutationObserver.disconnect();
+    overlayState.mutationObserver = null;
+  }
+
+  if (overlayState.captionEl) {
+    overlayState.captionEl.textContent = "";
+  }
+  if (overlayState.listEl) {
+    overlayState.listEl.replaceChildren();
+  }
+
+  const {
+    mountTargetEl,
+    mountStyleSnapshot,
+    root,
+    sidebarEl
+  } = overlayState;
+
+  if (root) {
+    root.remove();
+  }
+  if (sidebarEl) {
+    sidebarEl.remove();
+  }
+
+  if (mountTargetEl) {
+    delete mountTargetEl.dataset.jimakuOverlayHost;
+    delete mountTargetEl.dataset.sidebarOpen;
+    delete mountTargetEl.dataset.overlayVisible;
+    restoreInlineStyle(mountTargetEl, mountStyleSnapshot);
+  }
+
+  overlayState.mountTargetEl = null;
+  overlayState.layoutEl = null;
+  overlayState.root = null;
+  overlayState.captionEl = null;
+  overlayState.sidebarEl = null;
+  overlayState.headerTitleEl = null;
+  overlayState.headerMetaEl = null;
+  overlayState.listEl = null;
+  overlayState.mountStyleSnapshot = null;
+  overlayState.mountNaturalWidth = 0;
+  overlayState.renderSignature = "";
+  overlayState.captionSignature = "";
 }
 
 function attachOverlayObservers(target) {
@@ -485,7 +743,13 @@ function attachOverlayObservers(target) {
   try {
     overlayState.resizeObserver = new ResizeObserver(() => positionOverlay());
     overlayState.resizeObserver.observe(target);
-    const parent = target.parentElement;
+    if (overlayState.mountTargetEl && overlayState.mountTargetEl !== target) {
+      overlayState.resizeObserver.observe(overlayState.mountTargetEl);
+    }
+    if (overlayState.layoutEl) {
+      overlayState.resizeObserver.observe(overlayState.layoutEl);
+    }
+    const parent = overlayState.layoutEl?.parentElement || target.parentElement;
     if (parent) overlayState.resizeObserver.observe(parent);
   } catch (error) {
     overlayState.resizeObserver = null;
@@ -503,30 +767,60 @@ function attachOverlayObservers(target) {
     overlayState.mutationObserver = null;
   }
 
+  window.removeEventListener("resize", positionOverlay);
+  window.removeEventListener("scroll", positionOverlay, true);
+  document.removeEventListener("fullscreenchange", positionOverlay);
   window.addEventListener("resize", positionOverlay, { passive: true });
   window.addEventListener("scroll", positionOverlay, { passive: true, capture: true });
   document.addEventListener("fullscreenchange", positionOverlay, { passive: true });
 }
 
 function positionOverlay() {
-  const { root } = overlayState;
-  if (!root) return;
+  const { root, layoutEl } = overlayState;
+  if (!root || !layoutEl) return;
 
   const currentBest = chooseAnchor();
   if (currentBest.element) {
+    const nextMountTarget = findMountTarget(currentBest.element);
+    if (currentBest.element !== overlayState.anchorEl || nextMountTarget !== overlayState.mountTargetEl) {
+      mountOverlay(currentBest.element);
+      return;
+    }
+
     overlayState.anchorEl = currentBest.element;
     overlayState.video = currentBest.type === "video" ? currentBest.element : null;
   }
 
-  const target = overlayState.anchorEl;
+  const target = overlayState.mountTargetEl;
   if (!target) return;
 
   const rect = safeRect(target);
-  root.style.left = `${Math.max(0, rect.left + window.scrollX)}px`;
-  root.style.top = `${Math.max(0, rect.top + window.scrollY)}px`;
-  root.style.width = `${Math.max(0, rect.width)}px`;
-  root.style.height = `${Math.max(0, rect.height)}px`;
-  root.style.display = rect.width > 40 && rect.height > 30 ? "block" : "none";
+  if (!overlayState.sidebarOpen && rect.width > 0) {
+    overlayState.mountNaturalWidth = rect.width;
+  }
+
+  const layoutWidth = safeRect(layoutEl).width;
+  const parentWidth = layoutWidth || overlayState.layoutEl.parentElement?.clientWidth || rect.width || overlayState.mountNaturalWidth || 0;
+  const baseWidth = inManagedFullscreen()
+    ? "100%"
+    : overlayState.mountNaturalWidth > 0
+      ? `min(100%, ${Math.round(overlayState.mountNaturalWidth)}px)`
+      : "";
+  let sidebarWidth = Math.round(Math.max(
+    SIDEBAR_MIN_WIDTH_PX,
+    Math.min(SIDEBAR_MAX_WIDTH_PX, parentWidth * 0.28)
+  ));
+  const maxAllowedSidebarWidth = Math.max(0, parentWidth - 220);
+  sidebarWidth = maxAllowedSidebarWidth > 0
+    ? Math.min(sidebarWidth, maxAllowedSidebarWidth)
+    : 0;
+
+  const visible = !overlayState.hidden && rect.width > 40 && rect.height > 30;
+  layoutEl.style.width = baseWidth;
+  layoutEl.style.setProperty("--jimaku-sidebar-width", `${Math.max(0, sidebarWidth)}px`);
+  layoutEl.style.setProperty("--jimaku-sidebar-gap", `${SIDEBAR_GAP_PX}px`);
+  layoutEl.dataset.overlayVisible = visible ? "true" : "false";
+  root.classList.toggle("hidden", !visible);
 }
 
 function startLoop() {
@@ -546,8 +840,8 @@ function stopLoop() {
 }
 
 function renderCue() {
-  const { textEl, cues } = overlayState;
-  if (!textEl) return;
+  const { cues } = overlayState;
+  if (!overlayState.listEl || !overlayState.captionEl) return;
 
   if (window === window.top && hasFreshRemotePlayback()) {
     const iframe = findPlayerIframe();
@@ -576,35 +870,189 @@ function renderCue() {
   }
 
   if (!Number.isFinite(now)) {
-    textEl.textContent = "";
+    renderBottomCaption("");
+    renderSidebarState(null, -1, 0);
     return;
   }
 
-  const cue = cues.find((item) => now >= item.start && now <= item.end);
-  textEl.textContent = cue ? cue.text : "";
+  const context = findCueContext(cues, now);
+  const activeCue = context.activeIndex >= 0 ? cues[context.activeIndex] : null;
+  renderBottomCaption(activeCue ? activeCue.text : "");
+  renderSidebarState(now, context.activeIndex, context.focusIndex);
 }
 
 function clearOverlay(removeNode = true) {
   stopLoop();
   overlayState.cues = [];
-  if (overlayState.resizeObserver) {
-    overlayState.resizeObserver.disconnect();
-    overlayState.resizeObserver = null;
-  }
-  if (overlayState.mutationObserver) {
-    overlayState.mutationObserver.disconnect();
-    overlayState.mutationObserver = null;
-  }
-  if (overlayState.textEl) {
-    overlayState.textEl.textContent = "";
-  }
-  if (removeNode && overlayState.root) {
-    overlayState.root.remove();
-    overlayState.root = null;
-    overlayState.textEl = null;
+  overlayState.hidden = false;
+  overlayState.sidebarOpen = false;
+  if (removeNode) {
+    teardownMountedLayout();
     overlayState.video = null;
     overlayState.anchorEl = null;
   }
+  overlayState.renderSignature = "";
+  overlayState.captionSignature = "";
+}
+
+function updateOverlayHeader() {
+  if (!overlayState.headerTitleEl || !overlayState.headerMetaEl) return;
+
+  const title = overlayState.meta?.entryName || detectTitle() || "Jimaku Sidebar";
+  const metaParts = [];
+
+  if (overlayState.meta?.episode) {
+    metaParts.push(`Episode ${overlayState.meta.episode}`);
+  }
+  if (overlayState.meta?.fileName) {
+    metaParts.push(overlayState.meta.fileName);
+  }
+
+  overlayState.headerTitleEl.textContent = title;
+  overlayState.headerMetaEl.textContent = metaParts.join(" • ");
+}
+
+function updateSidebarVisibility() {
+  if (!overlayState.layoutEl) return;
+  syncMountedTargetLayout();
+}
+
+function renderBottomCaption(text) {
+  const { captionEl } = overlayState;
+  if (!captionEl) return;
+
+  const nextText = String(text || "");
+  if (nextText === overlayState.captionSignature) {
+    return;
+  }
+
+  overlayState.captionSignature = nextText;
+  captionEl.textContent = nextText;
+}
+
+function findCueContext(cues, now) {
+  if (!cues.length) {
+    return { activeIndex: -1, focusIndex: 0 };
+  }
+
+  let low = 0;
+  let high = cues.length - 1;
+  let activeIndex = -1;
+  let insertAt = cues.length;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const cue = cues[mid];
+
+    if (now < cue.start) {
+      insertAt = mid;
+      high = mid - 1;
+    } else if (now > cue.end) {
+      low = mid + 1;
+    } else {
+      activeIndex = mid;
+      insertAt = mid + 1;
+      break;
+    }
+  }
+
+  if (activeIndex >= 0) {
+    return { activeIndex, focusIndex: activeIndex };
+  }
+
+  if (insertAt >= cues.length) {
+    return { activeIndex: -1, focusIndex: cues.length - 1 };
+  }
+
+  return { activeIndex: -1, focusIndex: Math.max(0, insertAt) };
+}
+
+function renderSidebarState(now, activeIndex, focusIndex) {
+  const { listEl, cues } = overlayState;
+  if (!listEl) return;
+
+  const start = cues.length
+    ? Math.max(0, focusIndex - SIDEBAR_CONTEXT_BEFORE)
+    : 0;
+  const end = cues.length
+    ? Math.min(cues.length, focusIndex + SIDEBAR_CONTEXT_AFTER + 1)
+    : 0;
+  const signature = `${activeIndex}:${focusIndex}:${start}:${end}:${cues.length}:${Number.isFinite(now) ? 1 : 0}`;
+
+  if (signature === overlayState.renderSignature) {
+    return;
+  }
+  overlayState.renderSignature = signature;
+
+  listEl.replaceChildren();
+
+  if (!cues.length) {
+    listEl.appendChild(buildSidebarMessage(
+      "Load subtitles from the extension popup to populate the sidebar."
+    ));
+    return;
+  }
+
+  if (!Number.isFinite(now)) {
+    listEl.appendChild(buildSidebarMessage(
+      "Waiting for playback time from the player."
+    ));
+    return;
+  }
+
+  let activeCueEl = null;
+
+  for (let index = start; index < end; index += 1) {
+    const cue = cues[index];
+    const cueEl = document.createElement("article");
+    cueEl.className = "jimaku-overlay-cue";
+
+    if (index === activeIndex) {
+      cueEl.classList.add("active");
+      activeCueEl = cueEl;
+    } else if (cue.end < now) {
+      cueEl.classList.add("past");
+    } else {
+      cueEl.classList.add("upcoming");
+    }
+
+    const timeEl = document.createElement("div");
+    timeEl.className = "jimaku-overlay-cue-time";
+    timeEl.textContent = formatCueTimestamp(cue.start);
+
+    const textEl = document.createElement("div");
+    textEl.className = "jimaku-overlay-cue-text";
+    textEl.textContent = cue.text || " ";
+
+    cueEl.appendChild(timeEl);
+    cueEl.appendChild(textEl);
+    listEl.appendChild(cueEl);
+  }
+
+  if (overlayState.sidebarOpen && activeCueEl) {
+    activeCueEl.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function buildSidebarMessage(message) {
+  const el = document.createElement("div");
+  el.className = "jimaku-overlay-empty";
+  el.textContent = message;
+  return el;
+}
+
+function formatCueTimestamp(time) {
+  if (!Number.isFinite(time)) return "--:--";
+  const totalSeconds = Math.max(0, Math.floor(time));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 function parseSubtitleText(text) {

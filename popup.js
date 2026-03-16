@@ -6,10 +6,26 @@ const titleInput = $("title");
 const episodeInput = $("episode");
 const anilistIdInput = $("anilistId");
 const statusEl = $("status");
+const sidebarBtn = $("sidebarBtn");
+const toggleBtn = $("toggleBtn");
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
   statusEl.style.color = isError ? "#b91c1c" : "#374151";
+}
+
+function setSidebarButtonLabel(isOpen) {
+  sidebarBtn.textContent = isOpen ? "Hide sidebar" : "Show sidebar";
+}
+
+function setOverlayButtonLabel(isHidden) {
+  toggleBtn.textContent = isHidden ? "Show overlay" : "Hide overlay";
+}
+
+function syncControlLabels(state = {}) {
+  const hasOverlay = !!state.hasOverlay;
+  setSidebarButtonLabel(!!state.sidebarOpen);
+  setOverlayButtonLabel(!hasOverlay || !!state.hidden);
 }
 
 async function getActiveTab() {
@@ -56,9 +72,20 @@ async function restoreSettings() {
   titleInput.value = saved.title || "";
   episodeInput.value = saved.episode || "";
   anilistIdInput.value = saved.anilistId || "";
+  syncControlLabels();
 
   if (saved.apiKey) {
     setStatus("API key loaded from saved settings.");
+  }
+}
+
+async function refreshOverlayState() {
+  try {
+    const response = await sendToTab("GET_OVERLAY_STATE", {}, { frameId: TOP_FRAME_ID });
+    if (!response?.ok) return;
+    syncControlLabels(response);
+  } catch (error) {
+    // Ignore state refresh failures on pages without a player.
   }
 }
 
@@ -141,16 +168,34 @@ async function loadSubtitles() {
       await persistSettings();
     }
 
+    await refreshOverlayState();
     setStatus(response.message || "Subtitles loaded.");
   } catch (error) {
     setStatus(`Failed: ${error.message}`, true);
   }
 }
 
+async function toggleSidebar() {
+  try {
+    const response = await sendToTab("TOGGLE_SIDEBAR", {}, { frameId: TOP_FRAME_ID });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unknown error");
+    }
+    syncControlLabels(response);
+    setStatus(response.sidebarOpen ? "Transcript sidebar shown." : "Transcript sidebar hidden.");
+  } catch (error) {
+    setStatus(`Sidebar failed: ${error.message}`, true);
+  }
+}
+
 async function toggleOverlay() {
   try {
-    await sendToTab("TOGGLE_OVERLAY", {}, { frameId: TOP_FRAME_ID });
-    setStatus("Overlay toggled.");
+    const response = await sendToTab("TOGGLE_OVERLAY", {}, { frameId: TOP_FRAME_ID });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unknown error");
+    }
+    syncControlLabels(response);
+    setStatus(response.hidden ? "Overlay hidden." : "Overlay shown.");
   } catch (error) {
     setStatus(`Toggle failed: ${error.message}`, true);
   }
@@ -158,7 +203,11 @@ async function toggleOverlay() {
 
 async function clearOverlay() {
   try {
-    await sendToTab("CLEAR_SUBTITLES", {}, { frameId: TOP_FRAME_ID });
+    const response = await sendToTab("CLEAR_SUBTITLES", {}, { frameId: TOP_FRAME_ID });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unknown error");
+    }
+    syncControlLabels(response);
     setStatus("Overlay cleared.");
   } catch (error) {
     setStatus(`Clear failed: ${error.message}`, true);
@@ -167,6 +216,7 @@ async function clearOverlay() {
 
 $("detectBtn").addEventListener("click", autoDetect);
 $("loadBtn").addEventListener("click", loadSubtitles);
+$("sidebarBtn").addEventListener("click", toggleSidebar);
 $("toggleBtn").addEventListener("click", toggleOverlay);
 $("clearBtn").addEventListener("click", clearOverlay);
 
@@ -175,4 +225,4 @@ $("clearBtn").addEventListener("click", clearOverlay);
   input.addEventListener("change", () => schedulePersistStatus());
 });
 
-restoreSettings();
+restoreSettings().then(refreshOverlayState);

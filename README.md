@@ -7,7 +7,7 @@ A Chrome Manifest V3 extension that:
 - searches the Jimaku API for a matching entry,
 - fetches subtitles for a selected episode,
 - downloads the best subtitle candidate,
-- renders the subtitle text as an overlay on top of the video.
+- renders the subtitle text as bottom captions plus an optional `asbplayer`-style sidebar next to the player, controlled from the extension popup.
 
 ## What it supports
 
@@ -16,7 +16,7 @@ A Chrome Manifest V3 extension that:
 - Entry lookup via `GET /api/entries/search`
 - Episode file lookup via `GET /api/entries/{id}/files?episode=...`
 - ASS/SSA and SRT parsing
-- Overlay rendering on most normal HTML5 stream pages
+- Bottom-caption and sidebar transcript rendering on most normal HTML5 stream pages
 
 ## Current limitations
 
@@ -42,6 +42,7 @@ A Chrome Manifest V3 extension that:
 5. Click **Auto detect** or fill in title / episode manually.
 6. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
 7. Click **Load subtitles**.
+8. Use **Show sidebar** from the extension popup when you want the transcript panel.
 
 ## Notes
 

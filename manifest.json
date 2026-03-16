@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Jimaku Stream Overlay",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Search Jimaku.cc for subtitles and overlay them on HTML5 video streams.",
   "permissions": [
     "activeTab",

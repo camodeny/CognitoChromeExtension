@@ -55,6 +55,9 @@
         gap: 8px;
         margin-top: 12px;
       }
+      .buttons-single {
+        grid-template-columns: 1fr;
+      }
       #status {
         margin-top: 10px;
         font-size: 12px;
@@ -98,7 +101,11 @@
     </div>
 
     <div class="buttons">
+      <button id="sidebarBtn" class="secondary">Show sidebar</button>
       <button id="toggleBtn" class="secondary">Toggle overlay</button>
+    </div>
+
+    <div class="buttons buttons-single">
       <button id="clearBtn" class="secondary">Clear</button>
     </div>
 
