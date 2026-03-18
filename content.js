@@ -1057,11 +1057,26 @@ function positionOverlay() {
     : 0;
 
   const visible = !overlayState.hidden && rect.width > 40 && rect.height > 30;
-  layoutEl.style.width = baseWidth;
-  layoutEl.style.setProperty("--jimaku-sidebar-width", `${Math.max(0, sidebarWidth)}px`);
-  layoutEl.style.setProperty("--jimaku-sidebar-gap", `${SIDEBAR_GAP_PX}px`);
-  layoutEl.dataset.overlayVisible = visible ? "true" : "false";
-  root.classList.toggle("hidden", !visible);
+  const sidebarWidthValue = `${Math.max(0, sidebarWidth)}px`;
+  const sidebarGapValue = `${SIDEBAR_GAP_PX}px`;
+  const overlayVisibleValue = visible ? "true" : "false";
+
+  if (layoutEl.style.width !== baseWidth) {
+    layoutEl.style.width = baseWidth;
+  }
+  if (layoutEl.style.getPropertyValue("--jimaku-sidebar-width") !== sidebarWidthValue) {
+    layoutEl.style.setProperty("--jimaku-sidebar-width", sidebarWidthValue);
+  }
+  if (layoutEl.style.getPropertyValue("--jimaku-sidebar-gap") !== sidebarGapValue) {
+    layoutEl.style.setProperty("--jimaku-sidebar-gap", sidebarGapValue);
+  }
+  if (layoutEl.dataset.overlayVisible !== overlayVisibleValue) {
+    layoutEl.dataset.overlayVisible = overlayVisibleValue;
+  }
+  const rootHidden = root.classList.contains("hidden");
+  if (rootHidden === visible) {
+    root.classList.toggle("hidden", !visible);
+  }
 
   if (overlayState.definitionCardEl?.getAttribute("aria-hidden") === "false") {
     positionDefinitionCard(overlayState.definitionAnchorEl);
