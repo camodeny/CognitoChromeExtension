@@ -3,6 +3,7 @@
 A Chrome Manifest V3 extension that:
 
 - detects the main HTML5 `<video>` element on the current page,
+- pulls the current caption track directly from YouTube watch pages,
 - resolves the anime on AniList from the detected title when needed,
 - searches the Jimaku API for a matching entry,
 - fetches subtitles for a selected episode,
@@ -15,8 +16,10 @@ A Chrome Manifest V3 extension that:
 - AniList GraphQL title lookup via `https://graphql.anilist.co`
 - Entry lookup via `GET /api/entries/search`
 - Episode file lookup via `GET /api/entries/{id}/files?episode=...`
+- YouTube watch-page caption extraction with a native-track-first fallback to XML transcript parsing
 - ASS/SSA and SRT parsing
 - Bottom-caption and sidebar transcript rendering on most normal HTML5 stream pages
+- Clickable subtitle words with inline definition lookups for Japanese and English text
 
 ## Current limitations
 
@@ -35,14 +38,16 @@ A Chrome Manifest V3 extension that:
 
 ## Use
 
-1. Generate an API key in your Jimaku account.
+1. If you want to load Jimaku subtitles, generate an API key in your Jimaku account.
 2. Open a page with an HTML5 video stream.
 3. Click the extension icon.
-4. Paste your API key.
-5. Click **Auto detect** or fill in title / episode manually.
-6. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
-7. Click **Load subtitles**.
-8. Use **Show sidebar** from the extension popup when you want the transcript panel.
+4. On YouTube watch pages, click **Load subtitles** to pull the video's own captions directly.
+5. On non-YouTube pages, paste your Jimaku API key.
+6. Click **Auto detect** or fill in title / episode manually.
+7. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
+8. Click **Load subtitles**.
+9. Use **Show sidebar** from the extension popup when you want the transcript panel.
+10. Click a word in the bottom subtitle overlay or sidebar transcript to open its definition card.
 
 ## Notes
 

@@ -5,9 +5,18 @@ const apiKeyInput = $("apiKey");
 const titleInput = $("title");
 const episodeInput = $("episode");
 const anilistIdInput = $("anilistId");
+const popupTitleEl = $("popupTitle");
+const popupSubheadingEl = $("popupSubheading");
+const youtubeModeCardEl = $("youtubeModeCard");
+const jimakuFieldsEl = $("jimakuFields");
+const sourceButtonsEl = $("sourceButtons");
+const detectBtn = $("detectBtn");
+const loadBtn = $("loadBtn");
+const popupHintEl = $("popupHint");
 const statusEl = $("status");
 const sidebarBtn = $("sidebarBtn");
 const toggleBtn = $("toggleBtn");
+let pageMode = "default";
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
@@ -35,6 +44,35 @@ async function getActiveTab() {
 
 function isInjectableUrl(url = "") {
   return /^https?:/i.test(url);
+}
+
+function isYouTubeWatchUrl(url = "") {
+  try {
+    const parsed = new URL(url);
+    const isYouTubeHost = /(^|\.)youtube\.com$/i.test(parsed.hostname);
+    return isYouTubeHost && parsed.pathname === "/watch";
+  } catch (error) {
+    return false;
+  }
+}
+
+function applyPageMode(tab) {
+  const isYouTubeMode = isYouTubeWatchUrl(tab?.url);
+  pageMode = isYouTubeMode ? "youtube" : "default";
+
+  document.body.dataset.pageMode = pageMode;
+  popupTitleEl.textContent = isYouTubeMode ? "YouTube Caption Overlay" : "Jimaku Stream Overlay";
+  popupSubheadingEl.textContent = isYouTubeMode
+    ? "Use the current video's own captions for the overlay."
+    : "Search Jimaku subtitles and overlay them on the active player.";
+  youtubeModeCardEl.classList.toggle("hidden", !isYouTubeMode);
+  jimakuFieldsEl.classList.toggle("hidden", isYouTubeMode);
+  detectBtn.classList.toggle("hidden", isYouTubeMode);
+  sourceButtonsEl.classList.toggle("buttons-single", isYouTubeMode);
+  loadBtn.textContent = isYouTubeMode ? "Load YouTube subtitles" : "Load subtitles";
+  popupHintEl.textContent = isYouTubeMode
+    ? "YouTube mode uses the current video's caption track directly. Sidebar, overlay, and clear controls still work the same way."
+    : "On non-YouTube pages, load subtitles from Jimaku. ASS/SSA styling is still simplified to plain timed text.";
 }
 
 async function ensureContentScript(tab) {
@@ -73,8 +111,7 @@ async function restoreSettings() {
   episodeInput.value = saved.episode || "";
   anilistIdInput.value = saved.anilistId || "";
   syncControlLabels();
-
-  if (saved.apiKey) {
+  if (saved.apiKey && pageMode !== "youtube") {
     setStatus("API key loaded from saved settings.");
   }
 }
@@ -134,25 +171,41 @@ async function loadSubtitles() {
   const episode = Number(episodeInput.value);
   const anilistId = anilistIdInput.value.trim() ? Number(anilistIdInput.value) : null;
 
-  if (!apiKey) {
-    setStatus("Add your Jimaku API key first.", true);
-    return;
-  }
-  if (!title && !anilistId) {
-    setStatus("Provide an anime title or an AniList ID.", true);
-    return;
-  }
-  if (!Number.isFinite(episode) || episode < 1) {
-    setStatus("Provide a valid episode number.", true);
-    return;
-  }
-
-  await persistSettings();
-  setStatus(anilistId ? "Searching Jimaku..." : "Resolving AniList and searching Jimaku...");
-
   try {
     const tab = await getActiveTab();
     await ensureContentScript(tab);
+
+    if (pageMode === "youtube") {
+      setStatus("Loading YouTube subtitles...");
+      const response = await chrome.runtime.sendMessage({
+        type: "LOAD_YOUTUBE_SUBTITLES_FOR_TAB",
+        tabId: tab.id
+      });
+
+      if (!response?.ok) {
+        throw new Error(response?.error || "Unknown error");
+      }
+
+      await refreshOverlayState();
+      setStatus(response.message || "YouTube subtitles loaded.");
+      return;
+    }
+
+    if (!apiKey) {
+      setStatus("Add your Jimaku API key first.", true);
+      return;
+    }
+    if (!title && !anilistId) {
+      setStatus("Provide an anime title or an AniList ID.", true);
+      return;
+    }
+    if (!Number.isFinite(episode) || episode < 1) {
+      setStatus("Provide a valid episode number.", true);
+      return;
+    }
+
+    await persistSettings();
+    setStatus(anilistId ? "Searching Jimaku..." : "Resolving AniList and searching Jimaku...");
     const response = await chrome.runtime.sendMessage({
       type: "LOAD_SUBTITLES_FOR_TAB",
       tabId: tab.id,
@@ -221,8 +274,8 @@ async function clearOverlay() {
   }
 }
 
-$("detectBtn").addEventListener("click", autoDetect);
-$("loadBtn").addEventListener("click", loadSubtitles);
+detectBtn.addEventListener("click", autoDetect);
+loadBtn.addEventListener("click", loadSubtitles);
 $("sidebarBtn").addEventListener("click", toggleSidebar);
 $("toggleBtn").addEventListener("click", toggleOverlay);
 $("clearBtn").addEventListener("click", clearOverlay);
@@ -232,4 +285,20 @@ $("clearBtn").addEventListener("click", clearOverlay);
   input.addEventListener("change", () => schedulePersistStatus());
 });
 
-restoreSettings().then(refreshOverlayState);
+async function initPopup() {
+  try {
+    const tab = await getActiveTab();
+    applyPageMode(tab);
+  } catch (error) {
+    applyPageMode(null);
+  }
+
+  await restoreSettings();
+  await refreshOverlayState();
+
+  if (pageMode === "youtube" && !statusEl.textContent.trim()) {
+    setStatus("Ready to load the current video's captions.");
+  }
+}
+
+initPopup();

@@ -14,7 +14,22 @@
       }
       h1 {
         font-size: 16px;
-        margin: 0 0 10px;
+        margin: 0;
+      }
+      .subheading {
+        margin: 6px 0 12px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: #4b5563;
+      }
+      .mode-card {
+        margin-bottom: 12px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #fff7ed, #ffedd5);
+        color: #9a3412;
+        font-size: 12px;
+        line-height: 1.45;
       }
       .row { margin-bottom: 10px; }
       label {
@@ -58,6 +73,9 @@
       .buttons-single {
         grid-template-columns: 1fr;
       }
+      .hidden {
+        display: none !important;
+      }
       #status {
         margin-top: 10px;
         font-size: 12px;
@@ -72,30 +90,39 @@
     </style>
   </head>
   <body>
-    <h1>Jimaku Stream Overlay</h1>
+    <h1 id="popupTitle">Jimaku Stream Overlay</h1>
+    <p id="popupSubheading" class="subheading">
+      Load Jimaku subtitles on streaming sites, or use the page's own captions on YouTube.
+    </p>
 
-    <div class="row">
-      <label for="apiKey">Jimaku API key</label>
-      <input id="apiKey" type="password" placeholder="Paste your Jimaku API key" />
+    <div id="youtubeModeCard" class="mode-card hidden">
+      This page is a YouTube watch page. Load subtitles will use the video's caption track directly instead of Jimaku.
     </div>
 
-    <div class="row">
-      <label for="title">Anime title</label>
-      <input id="title" type="text" placeholder="Detected from page title when possible" />
-    </div>
-
-    <div class="grid row">
-      <div>
-        <label for="episode">Episode</label>
-        <input id="episode" type="number" min="1" step="1" placeholder="1" />
+    <div id="jimakuFields">
+      <div class="row">
+        <label for="apiKey">Jimaku API key</label>
+        <input id="apiKey" type="password" placeholder="Paste your Jimaku API key" />
       </div>
-      <div>
-        <label for="anilistId">AniList ID (optional)</label>
-        <input id="anilistId" type="number" min="1" step="1" placeholder="164212" />
+
+      <div class="row">
+        <label for="title">Anime title</label>
+        <input id="title" type="text" placeholder="Detected from page title when possible" />
+      </div>
+
+      <div class="grid row">
+        <div>
+          <label for="episode">Episode</label>
+          <input id="episode" type="number" min="1" step="1" placeholder="1" />
+        </div>
+        <div>
+          <label for="anilistId">AniList ID (optional)</label>
+          <input id="anilistId" type="number" min="1" step="1" placeholder="164212" />
+        </div>
       </div>
     </div>
 
-    <div class="buttons">
+    <div id="sourceButtons" class="buttons">
       <button id="detectBtn" class="secondary">Auto detect</button>
       <button id="loadBtn">Load subtitles</button>
     </div>
@@ -110,8 +137,8 @@
     </div>
 
     <div id="status"></div>
-    <p class="hint">
-      Works with HTML5 video elements. ASS/SSA and SRT are supported, but ASS styling is simplified to plain timed text.
+    <p id="popupHint" class="hint">
+      On YouTube watch pages, the popup uses the video's own captions. On other pages, it uses Jimaku. ASS/SSA styling is still simplified to plain timed text.
     </p>
 
     <script src="popup.js"></script>

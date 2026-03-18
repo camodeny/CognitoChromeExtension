@@ -13,6 +13,12 @@ let overlayState = {
   headerTitleEl: null,
   headerMetaEl: null,
   listEl: null,
+  definitionCardEl: null,
+  definitionTitleEl: null,
+  definitionMetaEl: null,
+  definitionBodyEl: null,
+  definitionLinkEl: null,
+  definitionAnchorEl: null,
   mountStyleSnapshot: null,
   mountNaturalWidth: 0,
   cues: [],
@@ -25,7 +31,11 @@ let overlayState = {
   remotePlayback: { currentTime: 0, paused: true, seenAt: 0 },
   renderSignature: "",
   captionSignature: "",
-  noticeTimerId: null
+  noticeTimerId: null,
+  definitionRequestId: 0,
+  remountRafId: null,
+  pendingMountTargetEl: null,
+  mountInProgress: false
 };
 
 const FRAME_HEARTBEAT_MS = 250;
@@ -36,6 +46,12 @@ const SIDEBAR_GAP_PX = 12;
 const SIDEBAR_CONTEXT_BEFORE = 2;
 const SIDEBAR_CONTEXT_AFTER = 4;
 const PAGE_METADATA_POLL_MS = 2000;
+const LOOKUP_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter("ja", { granularity: "word" })
+  : null;
+
+document.addEventListener("pointerdown", handleDocumentPointerDown, true);
+document.addEventListener("keydown", handleDocumentKeyDown, true);
 
 let pageMetadataLastSignature = "";
 let pageMetadataPollId = null;
@@ -472,6 +488,15 @@ function isOverlayNode(node) {
   return !!(node && node.nodeType === Node.ELEMENT_NODE && node.id && String(node.id).startsWith("jimaku-overlay-"));
 }
 
+function isOverlayManagedNode(node) {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  if (node.dataset?.jimakuOverlayHost === "true") return true;
+  if (isOverlayNode(node)) return true;
+  return !!node.closest?.(
+    "#jimaku-overlay-root, #jimaku-overlay-sidebar, #jimaku-overlay-definition, [data-jimaku-overlay-host='true']"
+  );
+}
+
 function snapshotInlineStyle(element) {
   return element.getAttribute("style");
 }
@@ -525,8 +550,23 @@ function syncMountedTargetLayout() {
   layoutEl.style.columnGap = "";
 }
 
+function getActiveFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
 function findMountTarget(anchor) {
   if (!anchor) return null;
+
+  const fullscreenEl = getActiveFullscreenElement();
+  if (
+    fullscreenEl instanceof Element &&
+    fullscreenEl !== document.body &&
+    fullscreenEl !== document.documentElement &&
+    fullscreenEl.contains(anchor) &&
+    !isOverlayManagedNode(fullscreenEl)
+  ) {
+    return fullscreenEl;
+  }
 
   const start = anchor instanceof HTMLVideoElement || anchor instanceof HTMLIFrameElement
     ? anchor.parentElement
@@ -560,7 +600,7 @@ function findMountTarget(anchor) {
 }
 
 function inManagedFullscreen() {
-  const fullscreenEl = document.fullscreenElement;
+  const fullscreenEl = getActiveFullscreenElement();
   return !!(fullscreenEl && overlayState.layoutEl && fullscreenEl.contains(overlayState.layoutEl));
 }
 
@@ -666,10 +706,32 @@ function waitForPlayableTarget(timeoutMs = 10000) {
   });
 }
 
+function queueOverlayRemount(target) {
+  overlayState.pendingMountTargetEl = target || overlayState.pendingMountTargetEl || null;
+  if (overlayState.remountRafId) {
+    return;
+  }
+
+  overlayState.remountRafId = requestAnimationFrame(() => {
+    overlayState.remountRafId = null;
+    const nextTarget = overlayState.pendingMountTargetEl || chooseAnchor().element;
+    overlayState.pendingMountTargetEl = null;
+    if (!nextTarget) {
+      return;
+    }
+    mountOverlay(nextTarget);
+  });
+}
+
 function mountOverlay(target) {
   const anchor = target || chooseAnchor().element;
   if (!anchor) {
     throw new Error("No supported player target found.");
+  }
+
+  if (overlayState.mountInProgress) {
+    queueOverlayRemount(anchor);
+    return;
   }
 
   const mountTarget = findMountTarget(anchor);
@@ -693,70 +755,124 @@ function mountOverlay(target) {
     return;
   }
 
-  teardownMountedLayout();
+  overlayState.mountInProgress = true;
+  try {
+    teardownMountedLayout();
 
-  const mountRect = safeRect(mountTarget);
-  const root = document.createElement("div");
-  root.id = "jimaku-overlay-root";
+    const mountRect = safeRect(mountTarget);
+    const root = document.createElement("div");
+    root.id = "jimaku-overlay-root";
 
-  const noticeEl = document.createElement("div");
-  noticeEl.id = "jimaku-overlay-notice";
+    const noticeEl = document.createElement("div");
+    noticeEl.id = "jimaku-overlay-notice";
 
-  const captionEl = document.createElement("div");
-  captionEl.id = "jimaku-overlay-caption";
+    const captionEl = document.createElement("div");
+    captionEl.id = "jimaku-overlay-caption";
 
-  const sidebarEl = document.createElement("section");
-  sidebarEl.id = "jimaku-overlay-sidebar";
+    const sidebarEl = document.createElement("section");
+    sidebarEl.id = "jimaku-overlay-sidebar";
 
-  const headerEl = document.createElement("header");
-  headerEl.id = "jimaku-overlay-header";
+    const headerEl = document.createElement("header");
+    headerEl.id = "jimaku-overlay-header";
 
-  const headerTitleEl = document.createElement("div");
-  headerTitleEl.id = "jimaku-overlay-title";
+    const headerTitleEl = document.createElement("div");
+    headerTitleEl.id = "jimaku-overlay-title";
 
-  const headerMetaEl = document.createElement("div");
-  headerMetaEl.id = "jimaku-overlay-meta";
+    const headerMetaEl = document.createElement("div");
+    headerMetaEl.id = "jimaku-overlay-meta";
 
-  const listEl = document.createElement("div");
-  listEl.id = "jimaku-overlay-list";
+    const listEl = document.createElement("div");
+    listEl.id = "jimaku-overlay-list";
 
-  headerEl.appendChild(headerTitleEl);
-  headerEl.appendChild(headerMetaEl);
-  sidebarEl.appendChild(headerEl);
-  sidebarEl.appendChild(listEl);
-  root.appendChild(noticeEl);
-  root.appendChild(captionEl);
-  const mountStyleSnapshot = snapshotInlineStyle(mountTarget);
-  applyMountedTargetStyles(mountTarget);
-  mountTarget.appendChild(sidebarEl);
-  mountTarget.appendChild(root);
+    const definitionCardEl = document.createElement("aside");
+    definitionCardEl.id = "jimaku-overlay-definition";
+    definitionCardEl.setAttribute("aria-hidden", "true");
 
-  overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
-  overlayState.anchorEl = anchor;
-  overlayState.mountTargetEl = mountTarget;
-  overlayState.layoutEl = mountTarget;
-  overlayState.root = root;
-  overlayState.noticeEl = noticeEl;
-  overlayState.captionEl = captionEl;
-  overlayState.sidebarEl = sidebarEl;
-  overlayState.headerTitleEl = headerTitleEl;
-  overlayState.headerMetaEl = headerMetaEl;
-  overlayState.listEl = listEl;
-  overlayState.mountStyleSnapshot = mountStyleSnapshot;
-  overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
-  overlayState.renderSignature = "";
-  overlayState.captionSignature = "";
+    const definitionHeaderEl = document.createElement("div");
+    definitionHeaderEl.className = "jimaku-overlay-definition-header";
 
-  updateOverlayHeader();
-  updateSidebarVisibility();
-  attachOverlayObservers(anchor);
-  positionOverlay();
+    const definitionHeadingWrapEl = document.createElement("div");
+    definitionHeadingWrapEl.className = "jimaku-overlay-definition-heading";
+
+    const definitionTitleEl = document.createElement("div");
+    definitionTitleEl.id = "jimaku-overlay-definition-title";
+
+    const definitionMetaEl = document.createElement("div");
+    definitionMetaEl.id = "jimaku-overlay-definition-meta";
+
+    const definitionCloseEl = document.createElement("button");
+    definitionCloseEl.type = "button";
+    definitionCloseEl.className = "jimaku-overlay-definition-close";
+    definitionCloseEl.setAttribute("aria-label", "Close definition");
+    definitionCloseEl.textContent = "Close";
+
+    const definitionBodyEl = document.createElement("div");
+    definitionBodyEl.id = "jimaku-overlay-definition-body";
+
+    const definitionLinkEl = document.createElement("a");
+    definitionLinkEl.id = "jimaku-overlay-definition-link";
+    definitionLinkEl.target = "_blank";
+    definitionLinkEl.rel = "noreferrer noopener";
+
+    definitionHeadingWrapEl.appendChild(definitionTitleEl);
+    definitionHeadingWrapEl.appendChild(definitionMetaEl);
+    definitionHeaderEl.appendChild(definitionHeadingWrapEl);
+    definitionHeaderEl.appendChild(definitionCloseEl);
+    definitionCardEl.appendChild(definitionHeaderEl);
+    definitionCardEl.appendChild(definitionBodyEl);
+    definitionCardEl.appendChild(definitionLinkEl);
+
+    headerEl.appendChild(headerTitleEl);
+    headerEl.appendChild(headerMetaEl);
+    sidebarEl.appendChild(headerEl);
+    sidebarEl.appendChild(listEl);
+    root.appendChild(noticeEl);
+    root.appendChild(captionEl);
+    const mountStyleSnapshot = snapshotInlineStyle(mountTarget);
+    applyMountedTargetStyles(mountTarget);
+    mountTarget.appendChild(sidebarEl);
+    mountTarget.appendChild(root);
+    mountTarget.appendChild(definitionCardEl);
+
+    root.addEventListener("click", handleOverlayInteraction);
+    sidebarEl.addEventListener("click", handleOverlayInteraction);
+    definitionCloseEl.addEventListener("click", closeDefinitionCard);
+
+    overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
+    overlayState.anchorEl = anchor;
+    overlayState.mountTargetEl = mountTarget;
+    overlayState.layoutEl = mountTarget;
+    overlayState.root = root;
+    overlayState.noticeEl = noticeEl;
+    overlayState.captionEl = captionEl;
+    overlayState.sidebarEl = sidebarEl;
+    overlayState.headerTitleEl = headerTitleEl;
+    overlayState.headerMetaEl = headerMetaEl;
+    overlayState.listEl = listEl;
+    overlayState.definitionCardEl = definitionCardEl;
+    overlayState.definitionTitleEl = definitionTitleEl;
+    overlayState.definitionMetaEl = definitionMetaEl;
+    overlayState.definitionBodyEl = definitionBodyEl;
+    overlayState.definitionLinkEl = definitionLinkEl;
+    overlayState.mountStyleSnapshot = mountStyleSnapshot;
+    overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
+    overlayState.renderSignature = "";
+    overlayState.captionSignature = "";
+
+    updateOverlayHeader();
+    updateSidebarVisibility();
+    attachOverlayObservers(anchor);
+    positionOverlay();
+  } finally {
+    overlayState.mountInProgress = false;
+  }
 }
 
 function teardownMountedLayout() {
   window.removeEventListener("resize", positionOverlay);
   window.removeEventListener("scroll", positionOverlay, true);
   document.removeEventListener("fullscreenchange", positionOverlay);
+  document.removeEventListener("webkitfullscreenchange", positionOverlay);
 
   if (overlayState.resizeObserver) {
     overlayState.resizeObserver.disconnect();
@@ -777,16 +893,23 @@ function teardownMountedLayout() {
   if (overlayState.listEl) {
     overlayState.listEl.replaceChildren();
   }
+  closeDefinitionCard();
   if (overlayState.noticeTimerId) {
     window.clearTimeout(overlayState.noticeTimerId);
     overlayState.noticeTimerId = null;
   }
+  if (overlayState.remountRafId) {
+    cancelAnimationFrame(overlayState.remountRafId);
+    overlayState.remountRafId = null;
+  }
+  overlayState.pendingMountTargetEl = null;
 
   const {
     mountTargetEl,
     mountStyleSnapshot,
     root,
-    sidebarEl
+    sidebarEl,
+    definitionCardEl
   } = overlayState;
 
   if (root) {
@@ -794,6 +917,9 @@ function teardownMountedLayout() {
   }
   if (sidebarEl) {
     sidebarEl.remove();
+  }
+  if (definitionCardEl) {
+    definitionCardEl.remove();
   }
 
   if (mountTargetEl) {
@@ -812,10 +938,17 @@ function teardownMountedLayout() {
   overlayState.headerTitleEl = null;
   overlayState.headerMetaEl = null;
   overlayState.listEl = null;
+  overlayState.definitionCardEl = null;
+  overlayState.definitionTitleEl = null;
+  overlayState.definitionMetaEl = null;
+  overlayState.definitionBodyEl = null;
+  overlayState.definitionLinkEl = null;
+  overlayState.definitionAnchorEl = null;
   overlayState.mountStyleSnapshot = null;
   overlayState.mountNaturalWidth = 0;
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
+  overlayState.mountInProgress = false;
 }
 
 function attachOverlayObservers(target) {
@@ -842,13 +975,33 @@ function attachOverlayObservers(target) {
   }
 
   try {
-    overlayState.mutationObserver = new MutationObserver(() => positionOverlay());
-    overlayState.mutationObserver.observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["class", "style"]
+    const observeDocumentMutations = (observer) => {
+      observer.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["class", "style"]
+      });
+    };
+
+    const mutationObserver = new MutationObserver((records) => {
+      const shouldReposition = records.some((record) => !isOverlayManagedNode(record.target));
+      if (!shouldReposition) {
+        return;
+      }
+
+      mutationObserver.disconnect();
+      try {
+        positionOverlay();
+      } finally {
+        if (overlayState.mutationObserver === mutationObserver) {
+          observeDocumentMutations(mutationObserver);
+        }
+      }
     });
+
+    observeDocumentMutations(mutationObserver);
+    overlayState.mutationObserver = mutationObserver;
   } catch (error) {
     overlayState.mutationObserver = null;
   }
@@ -856,9 +1009,11 @@ function attachOverlayObservers(target) {
   window.removeEventListener("resize", positionOverlay);
   window.removeEventListener("scroll", positionOverlay, true);
   document.removeEventListener("fullscreenchange", positionOverlay);
+  document.removeEventListener("webkitfullscreenchange", positionOverlay);
   window.addEventListener("resize", positionOverlay, { passive: true });
   window.addEventListener("scroll", positionOverlay, { passive: true, capture: true });
   document.addEventListener("fullscreenchange", positionOverlay, { passive: true });
+  document.addEventListener("webkitfullscreenchange", positionOverlay, { passive: true });
 }
 
 function positionOverlay() {
@@ -869,7 +1024,7 @@ function positionOverlay() {
   if (currentBest.element) {
     const nextMountTarget = findMountTarget(currentBest.element);
     if (currentBest.element !== overlayState.anchorEl || nextMountTarget !== overlayState.mountTargetEl) {
-      mountOverlay(currentBest.element);
+      queueOverlayRemount(currentBest.element);
       return;
     }
 
@@ -907,6 +1062,10 @@ function positionOverlay() {
   layoutEl.style.setProperty("--jimaku-sidebar-gap", `${SIDEBAR_GAP_PX}px`);
   layoutEl.dataset.overlayVisible = visible ? "true" : "false";
   root.classList.toggle("hidden", !visible);
+
+  if (overlayState.definitionCardEl?.getAttribute("aria-hidden") === "false") {
+    positionDefinitionCard(overlayState.definitionAnchorEl);
+  }
 }
 
 function startLoop() {
@@ -972,6 +1131,7 @@ function clearOverlay(removeNode = true) {
   overlayState.cues = [];
   overlayState.hidden = false;
   overlayState.sidebarOpen = false;
+  closeDefinitionCard();
   if (overlayState.noticeTimerId) {
     window.clearTimeout(overlayState.noticeTimerId);
     overlayState.noticeTimerId = null;
@@ -1040,6 +1200,252 @@ function updateSidebarVisibility() {
   syncMountedTargetLayout();
 }
 
+function renderInteractiveText(container, text) {
+  if (!container) return;
+
+  const fragment = document.createDocumentFragment();
+  const segments = segmentSubtitleText(text);
+
+  for (const segment of segments) {
+    if (segment.type === "newline") {
+      fragment.appendChild(document.createElement("br"));
+      continue;
+    }
+
+    if (!segment.lookup) {
+      fragment.appendChild(document.createTextNode(segment.text));
+      continue;
+    }
+
+    const wordEl = document.createElement("button");
+    wordEl.type = "button";
+    wordEl.className = "jimaku-overlay-word";
+    wordEl.dataset.lookupWord = segment.lookup;
+    wordEl.textContent = segment.text;
+    fragment.appendChild(wordEl);
+  }
+
+  container.replaceChildren(fragment);
+}
+
+function segmentSubtitleText(text) {
+  const raw = String(text || "");
+  if (!raw) return [];
+
+  const parts = raw.split(/(\n)/);
+  const segments = [];
+
+  for (const part of parts) {
+    if (!part) continue;
+    if (part === "\n") {
+      segments.push({ type: "newline" });
+      continue;
+    }
+
+    if (!LOOKUP_SEGMENTER) {
+      segments.push({
+        type: "text",
+        text: part,
+        lookup: isLookupToken(part) ? normalizeLookupWord(part) : ""
+      });
+      continue;
+    }
+
+    for (const item of LOOKUP_SEGMENTER.segment(part)) {
+      const lookup = item.isWordLike && isLookupToken(item.segment)
+        ? normalizeLookupWord(item.segment)
+        : "";
+      segments.push({
+        type: "text",
+        text: item.segment,
+        lookup
+      });
+    }
+  }
+
+  return segments;
+}
+
+function isLookupToken(value) {
+  const token = String(value || "").trim();
+  if (!token) return false;
+  if (!/[\p{L}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(token)) {
+    return false;
+  }
+  return !/^\p{N}+$/u.test(token);
+}
+
+function normalizeLookupWord(value) {
+  return String(value || "").normalize("NFKC").trim();
+}
+
+function handleOverlayInteraction(event) {
+  const wordEl = event.target.closest(".jimaku-overlay-word");
+  if (!wordEl) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+  openDefinitionCard(wordEl);
+}
+
+function handleDocumentPointerDown(event) {
+  const cardEl = overlayState.definitionCardEl;
+  if (!cardEl || cardEl.getAttribute("aria-hidden") === "true") return;
+
+  const target = event.target;
+  if (cardEl.contains(target)) return;
+  if (target.closest?.(".jimaku-overlay-word")) return;
+  closeDefinitionCard();
+}
+
+function handleDocumentKeyDown(event) {
+  if (event.key !== "Escape") return;
+  closeDefinitionCard();
+}
+
+async function openDefinitionCard(wordEl) {
+  const query = normalizeLookupWord(wordEl?.dataset.lookupWord || wordEl?.textContent || "");
+  if (!query || !overlayState.definitionCardEl) return;
+
+  const requestId = ++overlayState.definitionRequestId;
+  overlayState.definitionAnchorEl = wordEl;
+  showDefinitionCard({
+    title: query,
+    meta: "Looking up definition...",
+    entries: [],
+    sourceUrl: "",
+    sourceLabel: ""
+  }, wordEl);
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "LOOKUP_DEFINITION",
+      word: query
+    });
+
+    if (requestId !== overlayState.definitionRequestId) {
+      return;
+    }
+
+    if (!response?.ok || !response.definition) {
+      throw new Error(response?.error || "No definition found.");
+    }
+
+    showDefinitionCard(response.definition, wordEl);
+  } catch (error) {
+    if (requestId !== overlayState.definitionRequestId) {
+      return;
+    }
+
+    showDefinitionCard({
+      title: query,
+      meta: error.message || "No definition found.",
+      entries: [],
+      sourceUrl: "",
+      sourceLabel: ""
+    }, wordEl);
+  }
+}
+
+function showDefinitionCard(definition, anchorEl) {
+  const {
+    definitionCardEl,
+    definitionTitleEl,
+    definitionMetaEl,
+    definitionBodyEl,
+    definitionLinkEl
+  } = overlayState;
+
+  if (!definitionCardEl || !definitionTitleEl || !definitionMetaEl || !definitionBodyEl || !definitionLinkEl) {
+    return;
+  }
+
+  definitionTitleEl.textContent = definition.title || "Definition";
+  definitionMetaEl.textContent = definition.meta || "";
+  definitionBodyEl.replaceChildren();
+
+  const entries = Array.isArray(definition.entries) ? definition.entries : [];
+  if (!entries.length) {
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "jimaku-overlay-definition-empty";
+    emptyEl.textContent = definition.meta || "No definition found.";
+    definitionBodyEl.appendChild(emptyEl);
+  } else {
+    for (const entry of entries) {
+      const entryEl = document.createElement("section");
+      entryEl.className = "jimaku-overlay-definition-entry";
+
+      if (entry.label) {
+        const labelEl = document.createElement("div");
+        labelEl.className = "jimaku-overlay-definition-label";
+        labelEl.textContent = entry.label;
+        entryEl.appendChild(labelEl);
+      }
+
+      if (entry.text) {
+        const textEl = document.createElement("div");
+        textEl.className = "jimaku-overlay-definition-text";
+        textEl.textContent = entry.text;
+        entryEl.appendChild(textEl);
+      }
+
+      definitionBodyEl.appendChild(entryEl);
+    }
+  }
+
+  if (definition.sourceUrl) {
+    definitionLinkEl.href = definition.sourceUrl;
+    definitionLinkEl.textContent = definition.sourceLabel || "Open source";
+    definitionLinkEl.style.display = "";
+  } else {
+    definitionLinkEl.removeAttribute("href");
+    definitionLinkEl.textContent = "";
+    definitionLinkEl.style.display = "none";
+  }
+
+  definitionCardEl.setAttribute("aria-hidden", "false");
+  positionDefinitionCard(anchorEl);
+}
+
+function closeDefinitionCard() {
+  const cardEl = overlayState.definitionCardEl;
+  if (!cardEl) return;
+
+  overlayState.definitionRequestId += 1;
+  overlayState.definitionAnchorEl = null;
+  cardEl.setAttribute("aria-hidden", "true");
+  cardEl.style.left = "";
+  cardEl.style.top = "";
+}
+
+function positionDefinitionCard(anchorEl) {
+  const { definitionCardEl, mountTargetEl } = overlayState;
+  if (!definitionCardEl || !mountTargetEl || !anchorEl?.isConnected) return;
+
+  const mountRect = mountTargetEl.getBoundingClientRect();
+  const anchorRect = anchorEl.getBoundingClientRect();
+  const padding = 12;
+
+  definitionCardEl.style.left = `${padding}px`;
+  definitionCardEl.style.top = `${padding}px`;
+
+  const cardRect = definitionCardEl.getBoundingClientRect();
+  let left = anchorRect.left - mountRect.left;
+  let top = anchorRect.bottom - mountRect.top + 10;
+
+  const maxLeft = Math.max(padding, mountRect.width - cardRect.width - padding);
+  left = Math.min(Math.max(padding, left), maxLeft);
+
+  if (top + cardRect.height > mountRect.height - padding) {
+    top = anchorRect.top - mountRect.top - cardRect.height - 10;
+  }
+  const maxTop = Math.max(padding, mountRect.height - cardRect.height - padding);
+  top = Math.min(Math.max(padding, top), maxTop);
+
+  definitionCardEl.style.left = `${Math.round(left)}px`;
+  definitionCardEl.style.top = `${Math.round(top)}px`;
+}
+
 function renderBottomCaption(text) {
   const { captionEl } = overlayState;
   if (!captionEl) return;
@@ -1050,7 +1456,7 @@ function renderBottomCaption(text) {
   }
 
   overlayState.captionSignature = nextText;
-  captionEl.textContent = nextText;
+  renderInteractiveText(captionEl, nextText);
 }
 
 function findCueContext(cues, now) {
@@ -1145,7 +1551,7 @@ function renderSidebarState(now, activeIndex, focusIndex) {
 
     const textEl = document.createElement("div");
     textEl.className = "jimaku-overlay-cue-text";
-    textEl.textContent = cue.text || " ";
+    renderInteractiveText(textEl, cue.text || " ");
 
     cueEl.appendChild(timeEl);
     cueEl.appendChild(textEl);
