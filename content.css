@@ -1,31 +1,13 @@
-[data-jimaku-overlay-host="true"] {
-  --jimaku-sidebar-width: 320px;
-  --jimaku-sidebar-gap: 12px;
-}
-
-[data-jimaku-overlay-host="true"][data-sidebar-open="true"] > :not(#jimaku-overlay-root):not(#jimaku-overlay-sidebar) {
-  grid-column: 1;
-  grid-row: 1;
-  min-width: 0;
-  max-width: 100%;
-}
-
-[data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] {
-  grid-template-columns: minmax(0, 1fr) var(--jimaku-sidebar-width) !important;
-  column-gap: var(--jimaku-sidebar-gap);
-}
-
 #jimaku-overlay-root {
-  position: absolute;
-  inset: 0;
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
   z-index: 2147483644;
   box-sizing: border-box;
   overflow: hidden;
   pointer-events: none;
-}
-
-[data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] #jimaku-overlay-root {
-  right: calc(var(--jimaku-sidebar-width) + var(--jimaku-sidebar-gap));
 }
 
 #jimaku-overlay-root.hidden {
@@ -97,12 +79,14 @@
 }
 
 #jimaku-overlay-sidebar {
-  grid-column: 2;
-  grid-row: 1;
+  position: fixed;
+  left: 0;
+  top: 0;
   z-index: 2147483645;
+  width: 320px;
   min-width: 0;
   min-height: 0;
-  height: 100%;
+  height: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -125,7 +109,7 @@
     visibility 140ms ease;
 }
 
-[data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] #jimaku-overlay-sidebar {
+#jimaku-overlay-sidebar.visible {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -248,7 +232,7 @@
 }
 
 #jimaku-overlay-definition {
-  position: absolute;
+  position: fixed;
   z-index: 2147483646;
   width: min(360px, calc(100% - 24px));
   max-height: min(60vh, 420px);
@@ -385,23 +369,11 @@
 }
 
 @media (max-width: 900px) {
-  [data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] {
-    grid-template-columns: minmax(0, 1fr) !important;
-    grid-template-rows: auto minmax(220px, 34vh);
-    row-gap: var(--jimaku-sidebar-gap);
-  }
-
-  [data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] #jimaku-overlay-root {
-    right: 0;
-  }
-
   #jimaku-overlay-sidebar {
-    grid-column: 1;
-    grid-row: 2;
     transform: translateY(12px);
   }
 
-  [data-jimaku-overlay-host="true"][data-sidebar-open="true"][data-overlay-visible="true"] #jimaku-overlay-sidebar {
+  #jimaku-overlay-sidebar.visible {
     transform: translateY(0);
   }
 }

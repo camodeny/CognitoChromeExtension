@@ -35,7 +35,9 @@ let overlayState = {
   definitionRequestId: 0,
   remountRafId: null,
   pendingMountTargetEl: null,
-  mountInProgress: false
+  mountInProgress: false,
+  positionRafId: null,
+  lastAnchorRefreshAt: 0
 };
 
 const FRAME_HEARTBEAT_MS = 250;
@@ -520,34 +522,14 @@ function applyMountedTargetStyles(element) {
 }
 
 function syncMountedTargetLayout() {
-  const { layoutEl, sidebarEl } = overlayState;
-  if (!layoutEl) return;
+  const { sidebarEl } = overlayState;
+  if (!sidebarEl) return;
 
   const sidebarVisible = overlayState.sidebarOpen && !overlayState.hidden;
-  layoutEl.dataset.sidebarOpen = sidebarVisible ? "true" : "false";
   if (sidebarEl) {
-    sidebarEl.style.display = sidebarVisible ? "" : "none";
+    sidebarEl.classList.toggle("visible", sidebarVisible);
     sidebarEl.setAttribute("aria-hidden", sidebarVisible ? "false" : "true");
   }
-
-  if (sidebarVisible) {
-    layoutEl.style.display = "grid";
-    layoutEl.style.gridAutoRows = "minmax(0, auto)";
-    layoutEl.style.alignItems = "stretch";
-    layoutEl.style.justifyItems = "stretch";
-    layoutEl.style.minWidth = "0";
-    layoutEl.style.maxWidth = "100%";
-    return;
-  }
-
-  layoutEl.style.display = "";
-  layoutEl.style.gridTemplateColumns = "";
-  layoutEl.style.gridAutoRows = "";
-  layoutEl.style.alignItems = "";
-  layoutEl.style.justifyItems = "";
-  layoutEl.style.minWidth = "";
-  layoutEl.style.maxWidth = "";
-  layoutEl.style.columnGap = "";
 }
 
 function getActiveFullscreenElement() {
@@ -597,11 +579,6 @@ function findMountTarget(anchor) {
   }
 
   return best;
-}
-
-function inManagedFullscreen() {
-  const fullscreenEl = getActiveFullscreenElement();
-  return !!(fullscreenEl && overlayState.layoutEl && fullscreenEl.contains(overlayState.layoutEl));
 }
 
 function buildOverlayStateResponse() {
@@ -723,6 +700,48 @@ function queueOverlayRemount(target) {
   });
 }
 
+function scheduleOverlayPosition() {
+  if (!overlayState.root || overlayState.positionRafId) {
+    return;
+  }
+
+  overlayState.positionRafId = requestAnimationFrame(() => {
+    overlayState.positionRafId = null;
+    positionOverlay();
+  });
+}
+
+function refreshPlaybackTarget(force = false) {
+  const needsRemotePlayback = window === window.top && hasFreshRemotePlayback();
+  const hasConnectedAnchor = !!overlayState.anchorEl?.isConnected;
+  const hasConnectedVideo = !!overlayState.video?.isConnected;
+  const needsRefresh =
+    force
+    || !hasConnectedAnchor
+    || (needsRemotePlayback
+      ? !!overlayState.video
+      : !hasConnectedVideo);
+
+  if (!needsRefresh) {
+    return;
+  }
+
+  overlayState.lastAnchorRefreshAt = Date.now();
+  const nextTarget = chooseAnchor();
+  if (!nextTarget.element) {
+    if (!hasConnectedAnchor) {
+      overlayState.anchorEl = null;
+    }
+    if (needsRemotePlayback || !hasConnectedVideo) {
+      overlayState.video = null;
+    }
+    return;
+  }
+
+  overlayState.anchorEl = nextTarget.element;
+  overlayState.video = nextTarget.type === "video" ? nextTarget.element : null;
+}
+
 function mountOverlay(target) {
   const anchor = target || chooseAnchor().element;
   if (!anchor) {
@@ -735,8 +754,8 @@ function mountOverlay(target) {
   }
 
   const mountTarget = findMountTarget(anchor);
-  if (!mountTarget?.parentNode) {
-    throw new Error("Unable to attach the sidebar to the player container.");
+  if (!mountTarget?.isConnected) {
+    throw new Error("Unable to locate the player container.");
   }
 
   if (
@@ -828,11 +847,9 @@ function mountOverlay(target) {
     sidebarEl.appendChild(listEl);
     root.appendChild(noticeEl);
     root.appendChild(captionEl);
-    const mountStyleSnapshot = snapshotInlineStyle(mountTarget);
-    applyMountedTargetStyles(mountTarget);
-    mountTarget.appendChild(sidebarEl);
-    mountTarget.appendChild(root);
-    mountTarget.appendChild(definitionCardEl);
+    document.body.appendChild(sidebarEl);
+    document.body.appendChild(root);
+    document.body.appendChild(definitionCardEl);
 
     root.addEventListener("click", handleOverlayInteraction);
     sidebarEl.addEventListener("click", handleOverlayInteraction);
@@ -841,7 +858,7 @@ function mountOverlay(target) {
     overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
     overlayState.anchorEl = anchor;
     overlayState.mountTargetEl = mountTarget;
-    overlayState.layoutEl = mountTarget;
+    overlayState.layoutEl = root;
     overlayState.root = root;
     overlayState.noticeEl = noticeEl;
     overlayState.captionEl = captionEl;
@@ -854,25 +871,26 @@ function mountOverlay(target) {
     overlayState.definitionMetaEl = definitionMetaEl;
     overlayState.definitionBodyEl = definitionBodyEl;
     overlayState.definitionLinkEl = definitionLinkEl;
-    overlayState.mountStyleSnapshot = mountStyleSnapshot;
+    overlayState.mountStyleSnapshot = null;
     overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
     overlayState.renderSignature = "";
     overlayState.captionSignature = "";
+    overlayState.lastAnchorRefreshAt = 0;
 
     updateOverlayHeader();
     updateSidebarVisibility();
     attachOverlayObservers(anchor);
-    positionOverlay();
+    positionOverlay(true);
   } finally {
     overlayState.mountInProgress = false;
   }
 }
 
 function teardownMountedLayout() {
-  window.removeEventListener("resize", positionOverlay);
-  window.removeEventListener("scroll", positionOverlay, true);
-  document.removeEventListener("fullscreenchange", positionOverlay);
-  document.removeEventListener("webkitfullscreenchange", positionOverlay);
+  window.removeEventListener("resize", scheduleOverlayPosition);
+  window.removeEventListener("scroll", scheduleOverlayPosition, true);
+  document.removeEventListener("fullscreenchange", scheduleOverlayPosition);
+  document.removeEventListener("webkitfullscreenchange", scheduleOverlayPosition);
 
   if (overlayState.resizeObserver) {
     overlayState.resizeObserver.disconnect();
@@ -902,11 +920,14 @@ function teardownMountedLayout() {
     cancelAnimationFrame(overlayState.remountRafId);
     overlayState.remountRafId = null;
   }
+  if (overlayState.positionRafId) {
+    cancelAnimationFrame(overlayState.positionRafId);
+    overlayState.positionRafId = null;
+  }
   overlayState.pendingMountTargetEl = null;
 
   const {
     mountTargetEl,
-    mountStyleSnapshot,
     root,
     sidebarEl,
     definitionCardEl
@@ -920,13 +941,6 @@ function teardownMountedLayout() {
   }
   if (definitionCardEl) {
     definitionCardEl.remove();
-  }
-
-  if (mountTargetEl) {
-    delete mountTargetEl.dataset.jimakuOverlayHost;
-    delete mountTargetEl.dataset.sidebarOpen;
-    delete mountTargetEl.dataset.overlayVisible;
-    restoreInlineStyle(mountTargetEl, mountStyleSnapshot);
   }
 
   overlayState.mountTargetEl = null;
@@ -949,6 +963,7 @@ function teardownMountedLayout() {
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
   overlayState.mountInProgress = false;
+  overlayState.lastAnchorRefreshAt = 0;
 }
 
 function attachOverlayObservers(target) {
@@ -960,76 +975,74 @@ function attachOverlayObservers(target) {
   }
 
   try {
-    overlayState.resizeObserver = new ResizeObserver(() => positionOverlay());
+    overlayState.resizeObserver = new ResizeObserver(() => scheduleOverlayPosition());
     overlayState.resizeObserver.observe(target);
     if (overlayState.mountTargetEl && overlayState.mountTargetEl !== target) {
       overlayState.resizeObserver.observe(overlayState.mountTargetEl);
     }
-    if (overlayState.layoutEl) {
-      overlayState.resizeObserver.observe(overlayState.layoutEl);
-    }
-    const parent = overlayState.layoutEl?.parentElement || target.parentElement;
+    const parent = overlayState.mountTargetEl?.parentElement || target.parentElement;
     if (parent) overlayState.resizeObserver.observe(parent);
   } catch (error) {
     overlayState.resizeObserver = null;
   }
 
   try {
-    const observeDocumentMutations = (observer) => {
-      observer.observe(document.documentElement, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ["class", "style"]
-      });
-    };
+    const observedRoots = [
+      target.parentElement,
+      overlayState.mountTargetEl?.parentElement,
+      document.body
+    ].filter((node, index, list) => node && list.indexOf(node) === index);
 
     const mutationObserver = new MutationObserver((records) => {
-      const shouldReposition = records.some((record) => !isOverlayManagedNode(record.target));
+      const shouldReposition = records.some((record) => {
+        if (isOverlayManagedNode(record.target)) {
+          return false;
+        }
+        return [...record.addedNodes, ...record.removedNodes].some((node) => !isOverlayManagedNode(node));
+      });
       if (!shouldReposition) {
         return;
       }
 
-      mutationObserver.disconnect();
-      try {
-        positionOverlay();
-      } finally {
-        if (overlayState.mutationObserver === mutationObserver) {
-          observeDocumentMutations(mutationObserver);
-        }
-      }
+      scheduleOverlayPosition();
     });
 
-    observeDocumentMutations(mutationObserver);
+    for (const root of observedRoots) {
+      mutationObserver.observe(root, {
+        subtree: true,
+        childList: true
+      });
+    }
     overlayState.mutationObserver = mutationObserver;
   } catch (error) {
     overlayState.mutationObserver = null;
   }
 
-  window.removeEventListener("resize", positionOverlay);
-  window.removeEventListener("scroll", positionOverlay, true);
-  document.removeEventListener("fullscreenchange", positionOverlay);
-  document.removeEventListener("webkitfullscreenchange", positionOverlay);
-  window.addEventListener("resize", positionOverlay, { passive: true });
-  window.addEventListener("scroll", positionOverlay, { passive: true, capture: true });
-  document.addEventListener("fullscreenchange", positionOverlay, { passive: true });
-  document.addEventListener("webkitfullscreenchange", positionOverlay, { passive: true });
+  window.removeEventListener("resize", scheduleOverlayPosition);
+  window.removeEventListener("scroll", scheduleOverlayPosition, true);
+  document.removeEventListener("fullscreenchange", scheduleOverlayPosition);
+  document.removeEventListener("webkitfullscreenchange", scheduleOverlayPosition);
+  window.addEventListener("resize", scheduleOverlayPosition, { passive: true });
+  window.addEventListener("scroll", scheduleOverlayPosition, { passive: true, capture: true });
+  document.addEventListener("fullscreenchange", scheduleOverlayPosition, { passive: true });
+  document.addEventListener("webkitfullscreenchange", scheduleOverlayPosition, { passive: true });
 }
 
-function positionOverlay() {
-  const { root, layoutEl } = overlayState;
-  if (!root || !layoutEl) return;
+function positionOverlay(forceRefresh = false) {
+  const { root, sidebarEl } = overlayState;
+  if (!root) return;
 
-  const currentBest = chooseAnchor();
-  if (currentBest.element) {
-    const nextMountTarget = findMountTarget(currentBest.element);
-    if (currentBest.element !== overlayState.anchorEl || nextMountTarget !== overlayState.mountTargetEl) {
-      queueOverlayRemount(currentBest.element);
+  const previousAnchor = overlayState.anchorEl;
+  const previousMountTarget = overlayState.mountTargetEl;
+
+  refreshPlaybackTarget(forceRefresh);
+
+  if (overlayState.anchorEl) {
+    const nextMountTarget = findMountTarget(overlayState.anchorEl);
+    if (overlayState.anchorEl !== previousAnchor || nextMountTarget !== previousMountTarget) {
+      queueOverlayRemount(overlayState.anchorEl);
       return;
     }
-
-    overlayState.anchorEl = currentBest.element;
-    overlayState.video = currentBest.type === "video" ? currentBest.element : null;
   }
 
   const target = overlayState.mountTargetEl;
@@ -1040,13 +1053,7 @@ function positionOverlay() {
     overlayState.mountNaturalWidth = rect.width;
   }
 
-  const layoutWidth = safeRect(layoutEl).width;
-  const parentWidth = layoutWidth || overlayState.layoutEl.parentElement?.clientWidth || rect.width || overlayState.mountNaturalWidth || 0;
-  const baseWidth = inManagedFullscreen()
-    ? "100%"
-    : overlayState.mountNaturalWidth > 0
-      ? `min(100%, ${Math.round(overlayState.mountNaturalWidth)}px)`
-      : "";
+  const parentWidth = rect.width || overlayState.mountNaturalWidth || 0;
   let sidebarWidth = Math.round(Math.max(
     SIDEBAR_MIN_WIDTH_PX,
     Math.min(SIDEBAR_MAX_WIDTH_PX, parentWidth * 0.28)
@@ -1057,22 +1064,42 @@ function positionOverlay() {
     : 0;
 
   const visible = !overlayState.hidden && rect.width > 40 && rect.height > 30;
-  const sidebarWidthValue = `${Math.max(0, sidebarWidth)}px`;
-  const sidebarGapValue = `${SIDEBAR_GAP_PX}px`;
-  const overlayVisibleValue = visible ? "true" : "false";
+  const sidebarVisible = overlayState.sidebarOpen && visible;
+  const viewportPadding = 12;
+  root.style.left = `${Math.round(rect.left)}px`;
+  root.style.top = `${Math.round(rect.top)}px`;
+  root.style.width = `${Math.max(0, Math.round(rect.width))}px`;
+  root.style.height = `${Math.max(0, Math.round(rect.height))}px`;
 
-  if (layoutEl.style.width !== baseWidth) {
-    layoutEl.style.width = baseWidth;
+  if (sidebarEl) {
+    sidebarEl.classList.toggle("visible", sidebarVisible);
+    sidebarEl.setAttribute("aria-hidden", sidebarVisible ? "false" : "true");
+    const fitsRight = rect.right + SIDEBAR_GAP_PX + sidebarWidth + viewportPadding <= window.innerWidth;
+    const fitsLeft = rect.left - SIDEBAR_GAP_PX - sidebarWidth >= viewportPadding;
+    let sidebarLeft = fitsRight
+      ? rect.right + SIDEBAR_GAP_PX
+      : fitsLeft
+        ? rect.left - SIDEBAR_GAP_PX - sidebarWidth
+        : Math.max(viewportPadding, Math.min(window.innerWidth - sidebarWidth - viewportPadding, rect.left));
+    let sidebarTop = rect.top;
+    let sidebarHeight = rect.height;
+
+    if (!fitsRight && !fitsLeft) {
+      sidebarWidth = Math.max(260, Math.min(window.innerWidth - viewportPadding * 2, rect.width));
+      sidebarLeft = Math.max(viewportPadding, Math.min(window.innerWidth - sidebarWidth - viewportPadding, rect.left));
+      sidebarTop = Math.max(viewportPadding, Math.min(window.innerHeight - 240, rect.bottom + SIDEBAR_GAP_PX));
+      sidebarHeight = Math.min(Math.max(220, window.innerHeight * 0.34), window.innerHeight - sidebarTop - viewportPadding);
+    } else {
+      sidebarTop = Math.max(viewportPadding, Math.min(window.innerHeight - 180, sidebarTop));
+      sidebarHeight = Math.min(rect.height, window.innerHeight - sidebarTop - viewportPadding);
+    }
+
+    sidebarEl.style.left = `${Math.round(sidebarLeft)}px`;
+    sidebarEl.style.top = `${Math.round(sidebarTop)}px`;
+    sidebarEl.style.width = `${Math.max(0, Math.round(sidebarWidth))}px`;
+    sidebarEl.style.height = `${Math.max(0, Math.round(sidebarHeight))}px`;
   }
-  if (layoutEl.style.getPropertyValue("--jimaku-sidebar-width") !== sidebarWidthValue) {
-    layoutEl.style.setProperty("--jimaku-sidebar-width", sidebarWidthValue);
-  }
-  if (layoutEl.style.getPropertyValue("--jimaku-sidebar-gap") !== sidebarGapValue) {
-    layoutEl.style.setProperty("--jimaku-sidebar-gap", sidebarGapValue);
-  }
-  if (layoutEl.dataset.overlayVisible !== overlayVisibleValue) {
-    layoutEl.dataset.overlayVisible = overlayVisibleValue;
-  }
+
   const rootHidden = root.classList.contains("hidden");
   if (rootHidden === visible) {
     root.classList.toggle("hidden", !visible);
@@ -1103,24 +1130,7 @@ function renderCue() {
   const { cues } = overlayState;
   if (!overlayState.listEl || !overlayState.captionEl) return;
 
-  if (window === window.top && hasFreshRemotePlayback()) {
-    const iframe = findPlayerIframe();
-    if (iframe) {
-      overlayState.video = null;
-      overlayState.anchorEl = iframe;
-    }
-  } else {
-    const localVideo = findVideo();
-    if (localVideo) {
-      overlayState.video = localVideo;
-      overlayState.anchorEl = localVideo;
-    } else if (!overlayState.anchorEl) {
-      const iframe = findPlayerIframe();
-      if (iframe) overlayState.anchorEl = iframe;
-    }
-  }
-
-  positionOverlay();
+  refreshPlaybackTarget();
 
   let now = null;
   if (overlayState.video) {
@@ -1211,8 +1221,9 @@ function updateOverlayHeader() {
 }
 
 function updateSidebarVisibility() {
-  if (!overlayState.layoutEl) return;
+  if (!overlayState.root) return;
   syncMountedTargetLayout();
+  overlayState.renderSignature = "";
 }
 
 function renderInteractiveText(container, text) {
@@ -1434,10 +1445,9 @@ function closeDefinitionCard() {
 }
 
 function positionDefinitionCard(anchorEl) {
-  const { definitionCardEl, mountTargetEl } = overlayState;
-  if (!definitionCardEl || !mountTargetEl || !anchorEl?.isConnected) return;
+  const { definitionCardEl } = overlayState;
+  if (!definitionCardEl || !anchorEl?.isConnected) return;
 
-  const mountRect = mountTargetEl.getBoundingClientRect();
   const anchorRect = anchorEl.getBoundingClientRect();
   const padding = 12;
 
@@ -1445,16 +1455,16 @@ function positionDefinitionCard(anchorEl) {
   definitionCardEl.style.top = `${padding}px`;
 
   const cardRect = definitionCardEl.getBoundingClientRect();
-  let left = anchorRect.left - mountRect.left;
-  let top = anchorRect.bottom - mountRect.top + 10;
+  let left = anchorRect.left;
+  let top = anchorRect.bottom + 10;
 
-  const maxLeft = Math.max(padding, mountRect.width - cardRect.width - padding);
+  const maxLeft = Math.max(padding, window.innerWidth - cardRect.width - padding);
   left = Math.min(Math.max(padding, left), maxLeft);
 
-  if (top + cardRect.height > mountRect.height - padding) {
-    top = anchorRect.top - mountRect.top - cardRect.height - 10;
+  if (top + cardRect.height > window.innerHeight - padding) {
+    top = anchorRect.top - cardRect.height - 10;
   }
-  const maxTop = Math.max(padding, mountRect.height - cardRect.height - padding);
+  const maxTop = Math.max(padding, window.innerHeight - cardRect.height - padding);
   top = Math.min(Math.max(padding, top), maxTop);
 
   definitionCardEl.style.left = `${Math.round(left)}px`;
@@ -1514,6 +1524,10 @@ function findCueContext(cues, now) {
 function renderSidebarState(now, activeIndex, focusIndex) {
   const { listEl, cues } = overlayState;
   if (!listEl) return;
+  if (!overlayState.sidebarOpen) {
+    overlayState.renderSignature = "";
+    return;
+  }
 
   const start = cues.length
     ? Math.max(0, focusIndex - SIDEBAR_CONTEXT_BEFORE)
