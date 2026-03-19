@@ -8,6 +8,8 @@ const anilistIdInput = $("anilistId");
 const popupTitleEl = $("popupTitle");
 const popupSubheadingEl = $("popupSubheading");
 const youtubeModeCardEl = $("youtubeModeCard");
+const youtubeTrackRowEl = $("youtubeTrackRow");
+const youtubeTrackSelectEl = $("youtubeTrackSelect");
 const jimakuFieldsEl = $("jimakuFields");
 const sourceButtonsEl = $("sourceButtons");
 const detectBtn = $("detectBtn");
@@ -17,6 +19,7 @@ const statusEl = $("status");
 const sidebarBtn = $("sidebarBtn");
 const toggleBtn = $("toggleBtn");
 let pageMode = "default";
+let youtubeTrackOptions = [];
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
@@ -66,13 +69,77 @@ function applyPageMode(tab) {
     ? "Use the current video's own captions for the overlay."
     : "Search Jimaku subtitles and overlay them on the active player.";
   youtubeModeCardEl.classList.toggle("hidden", !isYouTubeMode);
+  youtubeTrackRowEl.classList.toggle("hidden", !isYouTubeMode);
   jimakuFieldsEl.classList.toggle("hidden", isYouTubeMode);
   detectBtn.classList.toggle("hidden", isYouTubeMode);
   sourceButtonsEl.classList.toggle("buttons-single", isYouTubeMode);
   loadBtn.textContent = isYouTubeMode ? "Load YouTube subtitles" : "Load subtitles";
   popupHintEl.textContent = isYouTubeMode
-    ? "YouTube mode uses the current video's caption track directly. Sidebar, overlay, and clear controls still work the same way."
+    ? "YouTube mode lets you choose from the video's available caption tracks before loading."
     : "On non-YouTube pages, load subtitles from Jimaku. ASS/SSA styling is still simplified to plain timed text.";
+}
+
+function setYouTubeTrackOptions(tracks = []) {
+  youtubeTrackOptions = Array.isArray(tracks) ? tracks : [];
+  youtubeTrackSelectEl.replaceChildren();
+
+  if (!youtubeTrackOptions.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No caption tracks found";
+    youtubeTrackSelectEl.appendChild(option);
+    youtubeTrackSelectEl.disabled = true;
+    return;
+  }
+
+  for (const track of youtubeTrackOptions) {
+    const option = document.createElement("option");
+    option.value = track.id || "";
+    option.textContent = track.label || track.languageCode || "Unknown track";
+    if (track.selected) {
+      option.selected = true;
+    }
+    youtubeTrackSelectEl.appendChild(option);
+  }
+
+  youtubeTrackSelectEl.disabled = false;
+}
+
+async function refreshYouTubeTrackOptions() {
+  if (pageMode !== "youtube") {
+    return;
+  }
+
+  try {
+    const tab = await getActiveTab();
+    if (!tab?.id) {
+      throw new Error("No active tab found.");
+    }
+
+    youtubeTrackSelectEl.disabled = true;
+    youtubeTrackSelectEl.replaceChildren();
+    const loadingOption = document.createElement("option");
+    loadingOption.value = "";
+    loadingOption.textContent = "Loading caption tracks...";
+    youtubeTrackSelectEl.appendChild(loadingOption);
+
+    const response = await chrome.runtime.sendMessage({
+      type: "LIST_YOUTUBE_SUBTITLE_TRACKS_FOR_TAB",
+      tabId: tab.id
+    });
+
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to load YouTube caption tracks.");
+    }
+
+    setYouTubeTrackOptions(response.tracks || []);
+    if (!statusEl.textContent.trim()) {
+      setStatus("Ready to load the selected YouTube subtitle track.");
+    }
+  } catch (error) {
+    setYouTubeTrackOptions([]);
+    setStatus(`Track list failed: ${error.message}`, true);
+  }
 }
 
 async function ensureContentScript(tab) {
@@ -176,10 +243,15 @@ async function loadSubtitles() {
     await ensureContentScript(tab);
 
     if (pageMode === "youtube") {
+      if (!youtubeTrackOptions.length || youtubeTrackSelectEl.disabled) {
+        await refreshYouTubeTrackOptions();
+      }
+
       setStatus("Loading YouTube subtitles...");
       const response = await chrome.runtime.sendMessage({
         type: "LOAD_YOUTUBE_SUBTITLES_FOR_TAB",
-        tabId: tab.id
+        tabId: tab.id,
+        trackId: youtubeTrackSelectEl.value || ""
       });
 
       if (!response?.ok) {
@@ -294,10 +366,13 @@ async function initPopup() {
   }
 
   await restoreSettings();
+  if (pageMode === "youtube") {
+    await refreshYouTubeTrackOptions();
+  }
   await refreshOverlayState();
 
   if (pageMode === "youtube" && !statusEl.textContent.trim()) {
-    setStatus("Ready to load the current video's captions.");
+    setStatus("Ready to load the selected YouTube subtitle track.");
   }
 }
 

@@ -38,7 +38,8 @@
         font-weight: 600;
         margin-bottom: 4px;
       }
-      input {
+      input,
+      select {
         box-sizing: border-box;
         width: 100%;
         padding: 8px;
@@ -97,6 +98,13 @@
 
     <div id="youtubeModeCard" class="mode-card hidden">
       This page is a YouTube watch page. Load subtitles will use the video's caption track directly instead of Jimaku.
+    </div>
+
+    <div id="youtubeTrackRow" class="row hidden">
+      <label for="youtubeTrackSelect">Subtitle track</label>
+      <select id="youtubeTrackSelect">
+        <option value="">Loading caption tracks...</option>
+      </select>
     </div>
 
     <div id="jimakuFields">

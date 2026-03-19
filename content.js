@@ -5,7 +5,6 @@ let overlayState = {
   video: null,
   anchorEl: null,
   mountTargetEl: null,
-  layoutEl: null,
   root: null,
   noticeEl: null,
   captionEl: null,
@@ -19,7 +18,6 @@ let overlayState = {
   definitionBodyEl: null,
   definitionLinkEl: null,
   definitionAnchorEl: null,
-  mountStyleSnapshot: null,
   mountNaturalWidth: 0,
   cues: [],
   rafId: null,
@@ -36,8 +34,7 @@ let overlayState = {
   remountRafId: null,
   pendingMountTargetEl: null,
   mountInProgress: false,
-  positionRafId: null,
-  lastAnchorRefreshAt: 0
+  positionRafId: null
 };
 
 const FRAME_HEARTBEAT_MS = 250;
@@ -499,28 +496,6 @@ function isOverlayManagedNode(node) {
   );
 }
 
-function snapshotInlineStyle(element) {
-  return element.getAttribute("style");
-}
-
-function restoreInlineStyle(element, snapshot) {
-  if (!element) return;
-  if (snapshot == null) {
-    element.removeAttribute("style");
-    return;
-  }
-  element.setAttribute("style", snapshot);
-}
-
-function applyMountedTargetStyles(element) {
-  if (!element) return;
-  element.dataset.jimakuOverlayHost = "true";
-  element.style.position = "relative";
-  element.style.boxSizing = "border-box";
-  element.style.isolation = "isolate";
-  element.style.overflow = "visible";
-}
-
 function syncMountedTargetLayout() {
   const { sidebarEl } = overlayState;
   if (!sidebarEl) return;
@@ -726,7 +701,6 @@ function refreshPlaybackTarget(force = false) {
     return;
   }
 
-  overlayState.lastAnchorRefreshAt = Date.now();
   const nextTarget = chooseAnchor();
   if (!nextTarget.element) {
     if (!hasConnectedAnchor) {
@@ -761,7 +735,6 @@ function mountOverlay(target) {
   if (
     overlayState.anchorEl === anchor &&
     overlayState.mountTargetEl === mountTarget &&
-    overlayState.layoutEl &&
     overlayState.root &&
     overlayState.listEl &&
     overlayState.captionEl
@@ -858,7 +831,6 @@ function mountOverlay(target) {
     overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
     overlayState.anchorEl = anchor;
     overlayState.mountTargetEl = mountTarget;
-    overlayState.layoutEl = root;
     overlayState.root = root;
     overlayState.noticeEl = noticeEl;
     overlayState.captionEl = captionEl;
@@ -871,11 +843,9 @@ function mountOverlay(target) {
     overlayState.definitionMetaEl = definitionMetaEl;
     overlayState.definitionBodyEl = definitionBodyEl;
     overlayState.definitionLinkEl = definitionLinkEl;
-    overlayState.mountStyleSnapshot = null;
     overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
     overlayState.renderSignature = "";
     overlayState.captionSignature = "";
-    overlayState.lastAnchorRefreshAt = 0;
 
     updateOverlayHeader();
     updateSidebarVisibility();
@@ -944,7 +914,6 @@ function teardownMountedLayout() {
   }
 
   overlayState.mountTargetEl = null;
-  overlayState.layoutEl = null;
   overlayState.root = null;
   overlayState.noticeEl = null;
   overlayState.captionEl = null;
@@ -958,12 +927,10 @@ function teardownMountedLayout() {
   overlayState.definitionBodyEl = null;
   overlayState.definitionLinkEl = null;
   overlayState.definitionAnchorEl = null;
-  overlayState.mountStyleSnapshot = null;
   overlayState.mountNaturalWidth = 0;
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
   overlayState.mountInProgress = false;
-  overlayState.lastAnchorRefreshAt = 0;
 }
 
 function attachOverlayObservers(target) {

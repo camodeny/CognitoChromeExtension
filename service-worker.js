@@ -18,7 +18,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "LOAD_YOUTUBE_SUBTITLES_FOR_TAB") {
-    loadYouTubeSubtitlesForTab(message.tabId)
+    loadYouTubeSubtitlesForTab(message.tabId, { trackId: message.trackId })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "LIST_YOUTUBE_SUBTITLE_TRACKS_FOR_TAB") {
+    listYouTubeSubtitleTracksForTab(message.tabId)
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
