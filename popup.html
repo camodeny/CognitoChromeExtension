@@ -32,6 +32,36 @@
         line-height: 1.45;
       }
       .row { margin-bottom: 10px; }
+      .section {
+        margin-bottom: 12px;
+        padding: 12px;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        background: white;
+      }
+      .section-title {
+        margin: 0 0 4px;
+        font-size: 12px;
+        font-weight: 700;
+        color: #111827;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .section-copy {
+        margin: 0 0 10px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: #4b5563;
+      }
+      .auth-user {
+        margin: 0 0 10px;
+        font-size: 13px;
+        color: #111827;
+      }
+      .auth-user strong {
+        display: block;
+        margin-bottom: 2px;
+      }
       label {
         display: block;
         font-size: 12px;
@@ -106,6 +136,37 @@
         <option value="">Loading caption tracks...</option>
       </select>
     </div>
+
+    <section class="section">
+      <p class="section-title">Flashcard Account</p>
+      <p class="section-copy">
+        Sign in to your Cognito Lingua account so the extension is ready to add cards later.
+      </p>
+
+      <div id="authLoggedOut">
+        <div class="row">
+          <label for="flashcardEmail">Email</label>
+          <input id="flashcardEmail" type="email" placeholder="you@example.com" autocomplete="username" />
+        </div>
+
+        <div class="row">
+          <label for="flashcardPassword">Password</label>
+          <input id="flashcardPassword" type="password" placeholder="Enter your password" autocomplete="current-password" />
+        </div>
+
+        <div class="buttons buttons-single">
+          <button id="loginBtn">Sign in or create account</button>
+        </div>
+      </div>
+
+      <div id="authLoggedIn" class="hidden">
+        <p id="authUser" class="auth-user"></p>
+        <div class="buttons">
+          <button id="openFlashcardAppBtn" class="secondary">Open app</button>
+          <button id="logoutBtn" class="secondary">Sign out</button>
+        </div>
+      </div>
+    </section>
 
     <div id="jimakuFields">
       <div class="row">

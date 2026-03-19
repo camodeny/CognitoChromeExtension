@@ -2,9 +2,11 @@ const API_BASE = "https://jimaku.cc";
 const ANILIST_API = "https://graphql.anilist.co";
 const JISHO_API = "https://jisho.org/api/v1/search/words";
 const ENGLISH_DICTIONARY_API = "https://api.dictionaryapi.dev/api/v2/entries/en";
+const FLASHCARD_APP_BASE = "https://cognito.pendergrass.dev";
 const TOP_FRAME_ID = 0;
 const AUTO_LOAD_SESSION_PREFIX = "autoLoadTab:";
 const AUTO_LOAD_RETRY_COOLDOWN_MS = 60000;
+const FLASHCARD_USER_STORAGE_KEY = "flashcardUser";
 const definitionCache = new Map();
 
 importScripts("youtube.js");
@@ -53,6 +55,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "DISABLE_AUTO_LOAD_FOR_TAB") {
     disableAutoLoadForTab(message.tabId)
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "GET_FLASHCARD_AUTH_USER") {
+    getFlashcardAuthUser()
+      .then((user) => sendResponse({ ok: true, user }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "FLASHCARD_LOGIN_OR_REGISTER") {
+    loginOrRegisterFlashcardUser(message.payload || {})
+      .then((user) => sendResponse({ ok: true, user }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "FLASHCARD_LOGOUT") {
+    clearFlashcardAuthUser()
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -261,6 +284,106 @@ async function saveAutoLoadContext(tabId, context) {
       updatedAt: Date.now()
     }
   });
+}
+
+async function getFlashcardAuthUser() {
+  const stored = await chrome.storage.local.get(FLASHCARD_USER_STORAGE_KEY);
+  return normalizeFlashcardUser(stored?.[FLASHCARD_USER_STORAGE_KEY]);
+}
+
+async function saveFlashcardAuthUser(user) {
+  const normalizedUser = normalizeFlashcardUser(user);
+  if (!normalizedUser) {
+    throw new Error("Login succeeded but no valid user was returned.");
+  }
+
+  await chrome.storage.local.set({
+    [FLASHCARD_USER_STORAGE_KEY]: normalizedUser
+  });
+
+  return normalizedUser;
+}
+
+async function clearFlashcardAuthUser() {
+  await chrome.storage.local.remove(FLASHCARD_USER_STORAGE_KEY);
+}
+
+function normalizeFlashcardUser(user) {
+  if (!user || typeof user !== "object") {
+    return null;
+  }
+
+  const id = user.id == null ? "" : String(user.id).trim();
+  const email = typeof user.email === "string" ? user.email.trim() : "";
+
+  if (!id || !email) {
+    return null;
+  }
+
+  return {
+    id,
+    email,
+    name: typeof user.name === "string" ? user.name : "",
+    created_at: user.created_at || null,
+    updated_at: user.updated_at || null
+  };
+}
+
+async function loginOrRegisterFlashcardUser({ email, password }) {
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  const normalizedPassword = String(password || "").trim();
+
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
+    throw new Error("Enter a valid email address.");
+  }
+
+  if (!normalizedPassword) {
+    throw new Error("Enter your password.");
+  }
+
+  let payload = await postFlashcardAuth("/api/users/login", {
+    email: normalizedEmail,
+    password: normalizedPassword
+  });
+
+  if (payload.status === 401) {
+    payload = await postFlashcardAuth("/api/users/register", {
+      email: normalizedEmail,
+      password: normalizedPassword
+    });
+  }
+
+  if (!payload.ok) {
+    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
+  }
+
+  return saveFlashcardAuthUser(payload.user);
+}
+
+async function postFlashcardAuth(path, body) {
+  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = {};
+  }
+
+  return {
+    status: response.status,
+    ok: response.ok && !!data?.ok,
+    user: data?.user || null,
+    error: data?.error || "",
+    message: data?.message || ""
+  };
 }
 
 function formatLoadMessage({ fileName, entryName, anilistId, anilistTitle, usedResolvedAniList }) {

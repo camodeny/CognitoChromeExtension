@@ -8,11 +8,13 @@ A Chrome Manifest V3 extension that:
 - searches the Jimaku API for a matching entry,
 - fetches subtitles for a selected episode,
 - downloads the best subtitle candidate,
+- signs in to the Cognito Lingua flashcard app (`https://cognito.pendergrass.dev`) from the popup,
 - renders the subtitle text as bottom captions plus an optional `asbplayer`-style sidebar next to the player, controlled from the extension popup.
 
 ## What it supports
 
 - Jimaku API auth via `Authorization` header
+- Cognito Lingua account sign-in via `POST /api/users/login` with a register fallback to `POST /api/users/register`
 - AniList GraphQL title lookup via `https://graphql.anilist.co`
 - Entry lookup via `GET /api/entries/search`
 - Episode file lookup via `GET /api/entries/{id}/files?episode=...`
@@ -42,12 +44,13 @@ A Chrome Manifest V3 extension that:
 2. Open a page with an HTML5 video stream.
 3. Click the extension icon.
 4. On YouTube watch pages, click **Load subtitles** to pull the video's own captions directly.
-5. On non-YouTube pages, paste your Jimaku API key.
-6. Click **Auto detect** or fill in title / episode manually.
-7. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
-8. Click **Load subtitles**.
-9. Use **Show sidebar** from the extension popup when you want the transcript panel.
-10. Click a word in the bottom subtitle overlay or sidebar transcript to open its definition card.
+5. Sign in to your Cognito Lingua account from the popup if you want the extension ready for future flashcard actions.
+6. On non-YouTube pages, paste your Jimaku API key.
+7. Click **Auto detect** or fill in title / episode manually.
+8. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
+9. Click **Load subtitles**.
+10. Use **Show sidebar** from the extension popup when you want the transcript panel.
+11. Click a word in the bottom subtitle overlay or sidebar transcript to open its definition card.
 
 ## Notes
 

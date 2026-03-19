@@ -1,10 +1,19 @@
 const TOP_FRAME_ID = 0;
+const FLASHCARD_APP_URL = "https://cognito.pendergrass.dev";
 const $ = (id) => document.getElementById(id);
 
 const apiKeyInput = $("apiKey");
 const titleInput = $("title");
 const episodeInput = $("episode");
 const anilistIdInput = $("anilistId");
+const flashcardEmailInput = $("flashcardEmail");
+const flashcardPasswordInput = $("flashcardPassword");
+const authLoggedOutEl = $("authLoggedOut");
+const authLoggedInEl = $("authLoggedIn");
+const authUserEl = $("authUser");
+const loginBtn = $("loginBtn");
+const logoutBtn = $("logoutBtn");
+const openFlashcardAppBtn = $("openFlashcardAppBtn");
 const popupTitleEl = $("popupTitle");
 const popupSubheadingEl = $("popupSubheading");
 const youtubeModeCardEl = $("youtubeModeCard");
@@ -20,10 +29,41 @@ const sidebarBtn = $("sidebarBtn");
 const toggleBtn = $("toggleBtn");
 let pageMode = "default";
 let youtubeTrackOptions = [];
+let flashcardUser = null;
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
   statusEl.style.color = isError ? "#b91c1c" : "#374151";
+}
+
+function renderFlashcardAuthState() {
+  const isSignedIn = !!flashcardUser?.id;
+  authLoggedOutEl.classList.toggle("hidden", isSignedIn);
+  authLoggedInEl.classList.toggle("hidden", !isSignedIn);
+
+  if (isSignedIn) {
+    authUserEl.innerHTML = `<strong>Signed in</strong>${escapeHtml(flashcardUser.email)}`;
+  } else {
+    authUserEl.textContent = "";
+  }
+}
+
+function setFlashcardAuthBusy(isBusy) {
+  loginBtn.disabled = isBusy;
+  flashcardEmailInput.disabled = isBusy;
+  flashcardPasswordInput.disabled = isBusy;
+  logoutBtn.disabled = isBusy;
+  openFlashcardAppBtn.disabled = isBusy;
+  loginBtn.textContent = isBusy ? "Signing in..." : "Sign in or create account";
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function setSidebarButtonLabel(isOpen) {
@@ -181,6 +221,16 @@ async function restoreSettings() {
   if (saved.apiKey && pageMode !== "youtube") {
     setStatus("API key loaded from saved settings.");
   }
+}
+
+async function refreshFlashcardAuthUser() {
+  const response = await chrome.runtime.sendMessage({ type: "GET_FLASHCARD_AUTH_USER" });
+  if (!response?.ok) {
+    throw new Error(response?.error || "Unable to load account.");
+  }
+
+  flashcardUser = response.user || null;
+  renderFlashcardAuthState();
 }
 
 async function refreshOverlayState() {
@@ -346,11 +396,87 @@ async function clearOverlay() {
   }
 }
 
+async function loginToFlashcardApp() {
+  const email = flashcardEmailInput.value.trim();
+  const password = flashcardPasswordInput.value;
+
+  if (!email || !email.includes("@")) {
+    setStatus("Enter a valid flashcard account email.", true);
+    flashcardEmailInput.focus();
+    return;
+  }
+
+  if (!password.trim()) {
+    setStatus("Enter your flashcard account password.", true);
+    flashcardPasswordInput.focus();
+    return;
+  }
+
+  setFlashcardAuthBusy(true);
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "FLASHCARD_LOGIN_OR_REGISTER",
+      payload: { email, password }
+    });
+
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to sign in.");
+    }
+
+    flashcardUser = response.user || null;
+    flashcardPasswordInput.value = "";
+    renderFlashcardAuthState();
+    setStatus(`Signed in to Cognito Lingua as ${flashcardUser?.email || email}.`);
+  } catch (error) {
+    setStatus(`Flashcard login failed: ${error.message}`, true);
+  } finally {
+    setFlashcardAuthBusy(false);
+  }
+}
+
+async function logoutFromFlashcardApp() {
+  setFlashcardAuthBusy(true);
+
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "FLASHCARD_LOGOUT" });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to sign out.");
+    }
+
+    flashcardUser = null;
+    flashcardPasswordInput.value = "";
+    renderFlashcardAuthState();
+    setStatus("Signed out of Cognito Lingua.");
+  } catch (error) {
+    setStatus(`Flashcard logout failed: ${error.message}`, true);
+  } finally {
+    setFlashcardAuthBusy(false);
+  }
+}
+
+async function openFlashcardApp() {
+  await chrome.tabs.create({ url: FLASHCARD_APP_URL });
+}
+
 detectBtn.addEventListener("click", autoDetect);
 loadBtn.addEventListener("click", loadSubtitles);
 $("sidebarBtn").addEventListener("click", toggleSidebar);
 $("toggleBtn").addEventListener("click", toggleOverlay);
 $("clearBtn").addEventListener("click", clearOverlay);
+loginBtn.addEventListener("click", loginToFlashcardApp);
+logoutBtn.addEventListener("click", logoutFromFlashcardApp);
+openFlashcardAppBtn.addEventListener("click", openFlashcardApp);
+flashcardEmailInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    loginToFlashcardApp();
+  }
+});
+flashcardPasswordInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    loginToFlashcardApp();
+  }
+});
 
 [apiKeyInput, titleInput, episodeInput, anilistIdInput].forEach((input) => {
   input.addEventListener("input", () => schedulePersistStatus());
@@ -365,11 +491,18 @@ async function initPopup() {
     applyPageMode(null);
   }
 
-  await restoreSettings();
-  if (pageMode === "youtube") {
-    await refreshYouTubeTrackOptions();
+  renderFlashcardAuthState();
+
+  try {
+    await restoreSettings();
+    await refreshFlashcardAuthUser();
+    if (pageMode === "youtube") {
+      await refreshYouTubeTrackOptions();
+    }
+    await refreshOverlayState();
+  } catch (error) {
+    setStatus(`Popup setup failed: ${error.message}`, true);
   }
-  await refreshOverlayState();
 
   if (pageMode === "youtube" && !statusEl.textContent.trim()) {
     setStatus("Ready to load the selected YouTube subtitle track.");
