@@ -3,6 +3,8 @@ importScripts("env-config.js");
 const API_BASE = "https://jimaku.cc";
 const ANILIST_API = "https://graphql.anilist.co";
 const JISHO_API = "https://jisho.org/api/v1/search/words";
+const DONG_CHINESE_DICTIONARY_BASE = "https://www.dong-chinese.com/wiki";
+const GOOGLE_TRANSLATE_API = "https://translate.googleapis.com/translate_a/single";
 const ENGLISH_DICTIONARY_API = "https://api.dictionaryapi.dev/api/v2/entries/en";
 const FLASHCARD_APP_BASE = getFlashcardAppBase();
 const TOP_FRAME_ID = 0;
@@ -11,6 +13,7 @@ const AUTO_LOAD_RETRY_COOLDOWN_MS = 60000;
 const FLASHCARD_USER_STORAGE_KEY = "flashcardUser";
 const FLASHCARD_SELECTED_DECK_STORAGE_KEY = "flashcardSelectedDeck";
 const definitionCache = new Map();
+const chineseSentenceCache = new Map();
 
 importScripts("youtube.js");
 
@@ -25,7 +28,7 @@ function getFlashcardAppBase() {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "LOOKUP_DEFINITION") {
-    lookupDefinition(message.word)
+    lookupDefinition(message.word, message.sourceMeta)
       .then((definition) => sendResponse({ ok: true, definition }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -187,7 +190,8 @@ async function loadSubtitlesForTab(tabId, { apiKey, title, episode, anilistId, e
       entryName: entry.name || entry.english_name || title,
       anilistId: resolvedAniListId,
       episode: numericEpisode,
-      fileName: getFileName(bestFile)
+      fileName: getFileName(bestFile),
+      languageCode: inferSubtitleLanguageCodeFromFileName(getFileName(bestFile))
     }
   }, { frameId: TOP_FRAME_ID });
 
@@ -529,12 +533,12 @@ async function addFlashcardCard({ definition, contextText, sourceMeta }) {
     throw new Error("Choose a flashcard deck first.");
   }
 
-  const model = await getPreferredFlashcardModel(selectedDeck.id, user.id);
+  const model = await getPreferredFlashcardModel(selectedDeck.id, user.id, definition, sourceMeta);
   if (!model) {
     throw new Error("No usable note type found for the selected deck.");
   }
 
-  const fields = buildFlashcardFields({
+  const fields = await buildFlashcardFields({
     model,
     definition,
     contextText,
@@ -562,7 +566,7 @@ async function addFlashcardCard({ definition, contextText, sourceMeta }) {
   };
 }
 
-async function getPreferredFlashcardModel(deckId, userId) {
+async function getPreferredFlashcardModel(deckId, userId, definition, sourceMeta) {
   const payload = await fetchFlashcardJson(
     `/api/decks/${encodeURIComponent(deckId)}/models?user_id=${encodeURIComponent(userId)}`
   );
@@ -576,6 +580,17 @@ async function getPreferredFlashcardModel(deckId, userId) {
 
   if (!models.length) {
     return null;
+  }
+
+  const normalizedDefinition = definition ? normalizeDefinitionForCard(definition) : null;
+  const isChineseDefinition = normalizedDefinition
+    ? shouldUseChineseFlashcardFormat(normalizedDefinition, sourceMeta)
+    : false;
+  if (isChineseDefinition) {
+    const chineseMiningModel = models.find((model) => hasNamedChineseMiningFields(model.fields));
+    if (chineseMiningModel) {
+      return chineseMiningModel;
+    }
   }
 
   const exactFrontBack = models.find(
@@ -593,9 +608,16 @@ async function getPreferredFlashcardModel(deckId, userId) {
   return models[0];
 }
 
-function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
+async function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
   const normalizedDefinition = normalizeDefinitionForCard(definition);
-  const backContent = buildFlashcardBackContent({
+  const isChineseDefinition = shouldUseChineseFlashcardFormat(normalizedDefinition, sourceMeta);
+  const chineseCardContent = !model.isCloze && isChineseDefinition
+    ? await buildChineseFlashcardContent({
+      definition: normalizedDefinition,
+      contextText
+    })
+    : null;
+  const backContent = chineseCardContent?.back || buildFlashcardBackContent({
     definition: normalizedDefinition,
     contextText,
     sourceMeta
@@ -616,10 +638,14 @@ function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
     return fields;
   }
 
+  if (chineseCardContent && applyNamedChineseMiningFields(fields, model.fields, chineseCardContent)) {
+    return fields;
+  }
+
   const frontField = pickFieldName(model.fields, ["Front", "Expression", "Word", "Term"]) || model.fields[0];
   const backField = pickFieldName(model.fields, ["Back", "Meaning", "Definition", "Answer"]) || model.fields[1] || model.fields[0];
 
-  fields[frontField] = normalizedDefinition.title;
+  fields[frontField] = chineseCardContent?.front || normalizedDefinition.title;
   if (backField !== frontField) {
     fields[backField] = backContent;
   }
@@ -637,6 +663,9 @@ function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
 function normalizeDefinitionForCard(definition) {
   const title = typeof definition?.title === "string" ? definition.title.trim() : "";
   const meta = typeof definition?.meta === "string" ? definition.meta.trim() : "";
+  const language = typeof definition?.language === "string" ? definition.language.trim().toLowerCase() : "";
+  const pinyin = typeof definition?.pinyin === "string" ? definition.pinyin.trim() : "";
+  const english = typeof definition?.english === "string" ? definition.english.trim() : "";
   const entries = Array.isArray(definition?.entries)
     ? definition.entries
       .map((entry) => ({
@@ -657,8 +686,191 @@ function normalizeDefinitionForCard(definition) {
   return {
     title,
     meta,
-    entries
+    entries,
+    language,
+    pinyin,
+    english
   };
+}
+
+function shouldUseChineseFlashcardFormat(definition, sourceMeta) {
+  if (definition.language === "chinese") {
+    return true;
+  }
+
+  const hintedLanguage = normalizeLookupLanguageCode(
+    sourceMeta?.languageCode || sourceMeta?.language || inferSubtitleLanguageCodeFromFileName(sourceMeta?.fileName)
+  );
+  return hintedLanguage === "chinese" && hasHanCharacters(definition.title);
+}
+
+async function buildChineseFlashcardContent({ definition, contextText }) {
+  const sentence = String(contextText || "").trim();
+  const sentenceDetails = sentence ? await lookupChineseSentenceDetails(sentence) : { pinyin: "", english: "" };
+  const wordEnglish = definition.english || extractPrimaryDefinitionEnglish(definition);
+
+  return {
+    chinese: definition.title,
+    pinyin: definition.pinyin,
+    english: wordEnglish,
+    chineseSentence: sentence,
+    chineseSentencePinyin: sentenceDetails.pinyin,
+    englishSentence: sentenceDetails.english,
+    front: renderFlashcardLines([
+      definition.title,
+      sentence
+    ], { preserveEmpty: false }),
+    back: renderFlashcardLines([
+      definition.title,
+      definition.pinyin,
+      wordEnglish,
+      sentence,
+      sentenceDetails.pinyin,
+      sentenceDetails.english
+    ], { preserveEmpty: true })
+  };
+}
+
+function hasNamedChineseMiningFields(fieldNames) {
+  const normalizedFields = new Set((Array.isArray(fieldNames) ? fieldNames : []).map(normalizeFlashcardFieldKey));
+  return normalizedFields.has("chinese") && normalizedFields.has("chinese sentence");
+}
+
+function applyNamedChineseMiningFields(fields, fieldNames, chineseCardContent) {
+  let populatedAnyField = false;
+
+  for (const fieldName of fieldNames) {
+    const normalizedField = normalizeFlashcardFieldKey(fieldName);
+    if (normalizedField === "chinese") {
+      fields[fieldName] = chineseCardContent.chinese;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "pinyin") {
+      fields[fieldName] = chineseCardContent.pinyin;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "english") {
+      fields[fieldName] = chineseCardContent.english;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "chinese sentence") {
+      fields[fieldName] = chineseCardContent.chineseSentence;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "chinese sentence pinyin") {
+      fields[fieldName] = chineseCardContent.chineseSentencePinyin;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "english sentence") {
+      fields[fieldName] = chineseCardContent.englishSentence;
+      populatedAnyField = true;
+    }
+  }
+
+  return populatedAnyField;
+}
+
+function normalizeFlashcardFieldKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+function renderFlashcardLines(lines, { preserveEmpty = false } = {}) {
+  const normalizedLines = preserveEmpty
+    ? lines.map((line) => String(line || "").trim())
+    : lines.map((line) => String(line || "").trim()).filter(Boolean);
+
+  return normalizedLines
+    .map((line) => `<div>${line ? escapeFlashcardHtml(line) : "&nbsp;"}</div>`)
+    .join("");
+}
+
+function extractPrimaryDefinitionEnglish(definition) {
+  if (definition.english) {
+    return definition.english;
+  }
+
+  for (const entry of definition.entries) {
+    if (entry?.text) {
+      return entry.text;
+    }
+  }
+
+  return "";
+}
+
+async function lookupChineseSentenceDetails(sentence) {
+  const normalizedSentence = String(sentence || "").trim();
+  if (!normalizedSentence) {
+    return { pinyin: "", english: "" };
+  }
+
+  if (chineseSentenceCache.has(normalizedSentence)) {
+    return chineseSentenceCache.get(normalizedSentence);
+  }
+
+  const url = new URL(GOOGLE_TRANSLATE_API);
+  url.searchParams.set("client", "gtx");
+  url.searchParams.set("sl", "zh-CN");
+  url.searchParams.set("tl", "en");
+  url.searchParams.append("dt", "t");
+  url.searchParams.append("dt", "rm");
+  url.searchParams.set("q", normalizedSentence);
+
+  try {
+    const response = await fetch(url.toString());
+    if (!response.ok) {
+      throw new Error(`Sentence translation failed (${response.status}).`);
+    }
+
+    const payload = await response.json();
+    const details = {
+      pinyin: extractGoogleTranslateRomanization(payload),
+      english: extractGoogleTranslateText(payload)
+    };
+
+    chineseSentenceCache.set(normalizedSentence, details);
+    if (chineseSentenceCache.size > 200) {
+      const firstKey = chineseSentenceCache.keys().next().value;
+      if (firstKey) chineseSentenceCache.delete(firstKey);
+    }
+
+    return details;
+  } catch (error) {
+    return { pinyin: "", english: "" };
+  }
+}
+
+function extractGoogleTranslateText(payload) {
+  const segments = Array.isArray(payload?.[0]) ? payload[0] : [];
+  return segments
+    .map((segment) => (typeof segment?.[0] === "string" ? segment[0].trim() : ""))
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+}
+
+function extractGoogleTranslateRomanization(payload) {
+  const directRomanization = Array.isArray(payload?.[0])
+    ? payload[0]
+      .map((segment) => (typeof segment?.[3] === "string" ? segment[3].trim() : ""))
+      .filter(Boolean)
+      .join(" ")
+      .trim()
+    : "";
+
+  if (directRomanization) {
+    return directRomanization;
+  }
+
+  return typeof payload?.[1]?.[3] === "string" ? payload[1][3].trim() : "";
 }
 
 function buildFlashcardBackContent({ definition, contextText, sourceMeta }) {
@@ -1092,6 +1304,29 @@ function scoreFile(file, episode) {
   return score;
 }
 
+function inferSubtitleLanguageCodeFromFileName(fileName) {
+  const name = String(fileName || "").trim();
+  if (!name) return "";
+
+  if (/(^|[^a-z])(chs|gb|zh-hans|zhs)([^a-z]|$)|简中|簡中|简体|簡體/iu.test(name)) {
+    return "zh-Hans";
+  }
+  if (/(^|[^a-z])(cht|big5|zh-hant|zht)([^a-z]|$)|繁中|繁體/iu.test(name)) {
+    return "zh-Hant";
+  }
+  if (/(^|[^a-z])(chi|zho|zh)([^a-z]|$)|chinese|mandarin|中文|汉语|漢語/iu.test(name)) {
+    return "zh";
+  }
+  if (/(^|[^a-z])(jpn|ja)([^a-z]|$)|japanese|日本語|かな|カナ/iu.test(name)) {
+    return "ja";
+  }
+  if (/(^|[^a-z])(eng|en)([^a-z]|$)|english/iu.test(name)) {
+    return "en";
+  }
+
+  return "";
+}
+
 function getFileName(file) {
   return file.name || file.filename || file.file_name || file.path || "subtitle.ass";
 }
@@ -1125,20 +1360,19 @@ function normalizeTitle(value) {
     .trim();
 }
 
-async function lookupDefinition(word) {
+async function lookupDefinition(word, sourceMeta) {
   const query = normalizeLookupQuery(word);
   if (!query) {
     throw new Error("Choose a word to look up.");
   }
 
-  const cacheKey = query.toLowerCase();
+  const languageHint = detectLookupLanguageHint(query, sourceMeta);
+  const cacheKey = `${languageHint || "auto"}:${query.toLowerCase()}`;
   if (definitionCache.has(cacheKey)) {
     return definitionCache.get(cacheKey);
   }
 
-  const definition = hasJapaneseCharacters(query)
-    ? await lookupJapaneseDefinition(query)
-    : await lookupEnglishDefinition(query);
+  const definition = await lookupDefinitionByLanguage(query, languageHint);
 
   definitionCache.set(cacheKey, definition);
   if (definitionCache.size > 200) {
@@ -1156,8 +1390,85 @@ function normalizeLookupQuery(word) {
     .replace(/^[^\p{L}\p{N}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+|[^\p{L}\p{N}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/gu, "");
 }
 
-function hasJapaneseCharacters(value) {
-  return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(String(value || ""));
+async function lookupDefinitionByLanguage(query, languageHint) {
+  if (languageHint === "japanese") {
+    return lookupJapaneseDefinition(query);
+  }
+  if (languageHint === "chinese") {
+    return lookupChineseDefinition(query);
+  }
+  if (languageHint === "english") {
+    return lookupEnglishDefinition(query);
+  }
+  if (hasJapaneseKana(query)) {
+    return lookupJapaneseDefinition(query);
+  }
+  if (hasHanCharacters(query)) {
+    return lookupHanDefinition(query);
+  }
+  return lookupEnglishDefinition(query);
+}
+
+async function lookupHanDefinition(query) {
+  try {
+    return await lookupJapaneseDefinition(query);
+  } catch (error) {
+    if (!isLookupNotFoundError(error)) {
+      throw error;
+    }
+  }
+
+  return lookupChineseDefinition(query);
+}
+
+function detectLookupLanguageHint(query, sourceMeta) {
+  if (hasJapaneseKana(query)) {
+    return "japanese";
+  }
+  if (!hasHanCharacters(query)) {
+    return "english";
+  }
+
+  const hintedLanguage = normalizeLookupLanguageCode(
+    sourceMeta?.languageCode || sourceMeta?.language || inferSubtitleLanguageCodeFromFileName(sourceMeta?.fileName)
+  );
+  if (hintedLanguage) {
+    return hintedLanguage;
+  }
+  return "";
+}
+
+function normalizeLookupLanguageCode(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (!normalized) return "";
+  if (normalized === "ja" || normalized === "jpn" || normalized.startsWith("ja-")) {
+    return "japanese";
+  }
+  if (
+    normalized === "zh" ||
+    normalized === "cmn" ||
+    normalized === "chi" ||
+    normalized === "zho" ||
+    normalized.startsWith("zh-")
+  ) {
+    return "chinese";
+  }
+  if (normalized === "en" || normalized === "eng" || normalized.startsWith("en-")) {
+    return "english";
+  }
+  return "";
+}
+
+function hasHanCharacters(value) {
+  return /\p{Script=Han}/u.test(String(value || ""));
+}
+
+function hasJapaneseKana(value) {
+  return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(String(value || ""));
+}
+
+function isLookupNotFoundError(error) {
+  return /No definition found/i.test(error?.message || "");
 }
 
 async function lookupJapaneseDefinition(query) {
@@ -1201,6 +1512,62 @@ async function lookupJapaneseDefinition(query) {
   };
 }
 
+async function lookupChineseDefinition(query) {
+  const response = await fetch(`${DONG_CHINESE_DICTIONARY_BASE}/${encodeURIComponent(query)}`);
+  if (!response.ok) {
+    throw new Error(`Dictionary lookup failed (${response.status}).`);
+  }
+
+  const html = await response.text();
+  const payload = extractDongChinesePreloadedData(html);
+  if (payload?.error) {
+    throw new Error(payload.details || `No definition found for "${query}".`);
+  }
+
+  const items = Array.isArray(payload) ? payload : payload ? [payload] : [];
+  const entry = rankDongChineseEntries(items, query)[0];
+  if (!entry) {
+    throw new Error(`No definition found for "${query}".`);
+  }
+
+  const dictionaryItems = Array.isArray(entry.items) ? entry.items.slice(0, 4) : [];
+  const primaryItem = dictionaryItems.find((item) => item?.pinyin) || dictionaryItems[0] || null;
+  const metaParts = [];
+  const alternateForm = entry.simp && entry.trad && entry.simp !== entry.trad ? entry.trad : "";
+
+  if (alternateForm && alternateForm !== entry.simp) {
+    metaParts.push(alternateForm);
+  }
+  if (primaryItem?.pinyin) {
+    metaParts.push(primaryItem.pinyin);
+  }
+  if (Number.isFinite(entry.statistics?.hskLevel)) {
+    metaParts.push(`HSK ${entry.statistics.hskLevel}`);
+  }
+
+  return {
+    title: entry.simp || entry.trad || query,
+    meta: metaParts.join(" • "),
+    language: "chinese",
+    pinyin: primaryItem?.pinyin || "",
+    english: entry.gloss || (
+      Array.isArray(primaryItem?.definitions)
+        ? primaryItem.definitions.slice(0, 4).filter(Boolean).join("; ")
+        : ""
+    ),
+    entries: dictionaryItems
+      .map((item) => ({
+        label: normalizeDongChineseSourceLabel(item?.source),
+        text: Array.isArray(item?.definitions)
+          ? item.definitions.slice(0, 4).filter(Boolean).join("; ")
+          : ""
+      }))
+      .filter((item) => item.text),
+    sourceUrl: `${DONG_CHINESE_DICTIONARY_BASE}/${encodeURIComponent(query)}`,
+    sourceLabel: "Open in Dong Chinese"
+  };
+}
+
 function rankJishoEntries(entries, query) {
   const normalizedQuery = normalizeTitle(query);
   return [...entries]
@@ -1230,6 +1597,47 @@ function normalizeSenseLabel(partsOfSpeech) {
   const parts = Array.isArray(partsOfSpeech) ? partsOfSpeech : [];
   const filtered = parts.filter((part) => part && !/wikipedia definition/i.test(part));
   return filtered.join(", ");
+}
+
+function extractDongChinesePreloadedData(html) {
+  const match = String(html || "").match(/window\.preloadedData=(.*?);window\.preloadedDataKey=/s);
+  if (!match?.[1]) {
+    throw new Error("The Chinese dictionary returned an unexpected response.");
+  }
+
+  try {
+    return JSON.parse(match[1]);
+  } catch (error) {
+    throw new Error("The Chinese dictionary returned invalid data.");
+  }
+}
+
+function rankDongChineseEntries(entries, query) {
+  return [...entries]
+    .map((entry) => {
+      let score = 0;
+      const normalizedQuery = normalizeTitle(query);
+      const names = [entry?.simp, entry?.trad, entry?.gloss].filter(Boolean).map(normalizeTitle);
+      for (const name of names) {
+        if (name === normalizedQuery) score += 120;
+        if (name.includes(normalizedQuery)) score += 30;
+      }
+      if (Array.isArray(entry?.items) && entry.items.some((item) => Array.isArray(item?.definitions) && item.definitions.length)) {
+        score += 10;
+      }
+      return { entry, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((item) => item.entry);
+}
+
+function normalizeDongChineseSourceLabel(source) {
+  const normalized = String(source || "").trim().toLowerCase();
+  if (!normalized) return "";
+  if (normalized === "cedict") {
+    return "CC-CEDICT";
+  }
+  return normalized.toUpperCase();
 }
 
 async function lookupEnglishDefinition(query) {

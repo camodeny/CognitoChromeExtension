@@ -23,7 +23,7 @@ A Chrome Manifest V3 extension that:
 - YouTube watch-page caption extraction with a native-track-first fallback to XML transcript parsing
 - ASS/SSA and SRT parsing
 - Bottom-caption and sidebar transcript rendering on most normal HTML5 stream pages
-- Clickable subtitle words with inline definition lookups for Japanese and English text
+- Clickable subtitle words with inline definition lookups for Japanese, Chinese, and English text
 
 ## Current limitations
 

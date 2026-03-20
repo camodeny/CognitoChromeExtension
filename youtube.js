@@ -22,7 +22,8 @@ async function loadYouTubeSubtitlesForTab(tabId, options = {}) {
     fileName,
     sourceMeta: {
       entryName: catalog.captionInfo.title || "YouTube",
-      fileName
+      fileName,
+      languageCode: loadedTrack.languageCode || ""
     }
   }, { frameId: TOP_FRAME_ID });
 

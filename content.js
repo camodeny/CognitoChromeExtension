@@ -48,9 +48,8 @@ const SIDEBAR_GAP_PX = 12;
 const SIDEBAR_CONTEXT_BEFORE = 2;
 const SIDEBAR_CONTEXT_AFTER = 4;
 const PAGE_METADATA_POLL_MS = 2000;
-const LOOKUP_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-  ? new Intl.Segmenter("ja", { granularity: "word" })
-  : null;
+const HAS_INTL_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function";
+const LOOKUP_SEGMENTERS = new Map();
 
 document.addEventListener("pointerdown", handleDocumentPointerDown, true);
 document.addEventListener("keydown", handleDocumentKeyDown, true);
@@ -1216,7 +1215,7 @@ function renderInteractiveText(container, text) {
   if (!container) return;
 
   const fragment = document.createDocumentFragment();
-  const segments = segmentSubtitleText(text);
+  const segments = segmentSubtitleText(text, overlayState.meta);
 
   for (const segment of segments) {
     if (segment.type === "newline") {
@@ -1240,7 +1239,7 @@ function renderInteractiveText(container, text) {
   container.replaceChildren(fragment);
 }
 
-function segmentSubtitleText(text) {
+function segmentSubtitleText(text, sourceMeta) {
   const raw = String(text || "");
   if (!raw) return [];
 
@@ -1254,7 +1253,8 @@ function segmentSubtitleText(text) {
       continue;
     }
 
-    if (!LOOKUP_SEGMENTER) {
+    const segmenter = getLookupSegmenter(resolveLookupSegmenterLocale(part, sourceMeta));
+    if (!segmenter) {
       segments.push({
         type: "text",
         text: part,
@@ -1263,7 +1263,7 @@ function segmentSubtitleText(text) {
       continue;
     }
 
-    for (const item of LOOKUP_SEGMENTER.segment(part)) {
+    for (const item of segmenter.segment(part)) {
       const lookup = item.isWordLike && isLookupToken(item.segment)
         ? normalizeLookupWord(item.segment)
         : "";
@@ -1276,6 +1276,91 @@ function segmentSubtitleText(text) {
   }
 
   return segments;
+}
+
+function getLookupSegmenter(locale) {
+  if (!HAS_INTL_SEGMENTER) {
+    return null;
+  }
+
+  const normalizedLocale = locale || "und";
+  if (!LOOKUP_SEGMENTERS.has(normalizedLocale)) {
+    try {
+      LOOKUP_SEGMENTERS.set(normalizedLocale, new Intl.Segmenter(normalizedLocale, { granularity: "word" }));
+    } catch (error) {
+      LOOKUP_SEGMENTERS.set(normalizedLocale, null);
+    }
+  }
+
+  return LOOKUP_SEGMENTERS.get(normalizedLocale) || null;
+}
+
+function resolveLookupSegmenterLocale(text, sourceMeta) {
+  if (hasJapaneseKana(text)) {
+    return "ja";
+  }
+  if (!hasHanCharacters(text)) {
+    return "en";
+  }
+
+  const hintedLocale = normalizeLookupSegmenterLocale(
+    sourceMeta?.languageCode || sourceMeta?.language || inferSubtitleLanguageCodeFromFileName(sourceMeta?.fileName)
+  );
+  if (hintedLocale) {
+    return hintedLocale;
+  }
+  return "und";
+}
+
+function normalizeLookupSegmenterLocale(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (!normalized) return "";
+  if (normalized === "ja" || normalized === "jpn" || normalized.startsWith("ja-")) {
+    return "ja";
+  }
+  if (
+    normalized === "zh" ||
+    normalized === "cmn" ||
+    normalized === "chi" ||
+    normalized === "zho" ||
+    normalized.startsWith("zh-")
+  ) {
+    return "zh";
+  }
+  if (normalized === "en" || normalized === "eng" || normalized.startsWith("en-")) {
+    return "en";
+  }
+  return "";
+}
+
+function inferSubtitleLanguageCodeFromFileName(fileName) {
+  const name = String(fileName || "").trim();
+  if (!name) return "";
+
+  if (/(^|[^a-z])(chs|gb|zh-hans|zhs)([^a-z]|$)|简中|簡中|简体|簡體/iu.test(name)) {
+    return "zh-Hans";
+  }
+  if (/(^|[^a-z])(cht|big5|zh-hant|zht)([^a-z]|$)|繁中|繁體/iu.test(name)) {
+    return "zh-Hant";
+  }
+  if (/(^|[^a-z])(chi|zho|zh)([^a-z]|$)|chinese|mandarin|中文|汉语|漢語/iu.test(name)) {
+    return "zh";
+  }
+  if (/(^|[^a-z])(jpn|ja)([^a-z]|$)|japanese|日本語|かな|カナ/iu.test(name)) {
+    return "ja";
+  }
+  if (/(^|[^a-z])(eng|en)([^a-z]|$)|english/iu.test(name)) {
+    return "en";
+  }
+  return "";
+}
+
+function hasHanCharacters(value) {
+  return /\p{Script=Han}/u.test(String(value || ""));
+}
+
+function hasJapaneseKana(value) {
+  return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(String(value || ""));
 }
 
 function isLookupToken(value) {
@@ -1336,7 +1421,8 @@ async function openDefinitionCard(wordEl) {
   try {
     const response = await chrome.runtime.sendMessage({
       type: "LOOKUP_DEFINITION",
-      word: query
+      word: query,
+      sourceMeta: overlayState.meta || null
     });
 
     if (requestId !== overlayState.definitionRequestId) {
@@ -1399,6 +1485,9 @@ function showDefinitionCard(definition, anchorEl) {
   overlayState.currentDefinition = {
     title: definition.title || "",
     meta: definition.meta || "",
+    language: definition.language || "",
+    pinyin: definition.pinyin || "",
+    english: definition.english || "",
     entries: Array.isArray(definition.entries) ? definition.entries : [],
     sourceUrl: definition.sourceUrl || "",
     sourceLabel: definition.sourceLabel || ""
