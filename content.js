@@ -56,6 +56,8 @@ const LOOKUP_SEGMENTERS = new Map();
 const SENTENCE_CAPTURE_MAX_DURATION_S = 20;
 const SENTENCE_CAPTURE_BOUNDARY_GAP_S = 1.25;
 const SENTENCE_CAPTURE_PADDING_S = 0.15;
+const SENTENCE_CAPTURE_COMPOSITE_FPS = 30;
+const SENTENCE_CAPTURE_MAX_WIDTH_PX = 1920;
 
 document.addEventListener("pointerdown", handleDocumentPointerDown, true);
 document.addEventListener("keydown", handleDocumentKeyDown, true);
@@ -1605,7 +1607,7 @@ async function addCurrentDefinitionAsCard() {
         type: "ADD_FLASHCARD_CARD_WITH_MEDIA",
         payload: {
           definition,
-          contextText: cardContext?.text || overlayState.captionSignature || "",
+          contextText: cardContext?.captureText || cardContext?.text || overlayState.captionSignature || "",
           sourceMeta: overlayState.meta || null,
           media: {
             bytes: Array.from(new Uint8Array(await capture.blob.arrayBuffer())),
@@ -1669,10 +1671,14 @@ function buildSentenceCardContext(cueIndex) {
 
   if (!cues.length || resolvedCueIndex < 0 || resolvedCueIndex >= cues.length) {
     return {
+      cueIndex: -1,
       cueStartIndex: -1,
       cueEndIndex: -1,
       start: NaN,
       end: NaN,
+      captureStart: NaN,
+      captureEnd: NaN,
+      captureText: overlayState.captionSignature || "",
       text: overlayState.captionSignature || ""
     };
   }
@@ -1706,10 +1712,14 @@ function buildSentenceCardContext(cueIndex) {
   }
 
   return {
+    cueIndex: resolvedCueIndex,
     cueStartIndex,
     cueEndIndex,
     start: cues[cueStartIndex].start,
     end: cues[cueEndIndex].end,
+    captureStart: cues[resolvedCueIndex].start,
+    captureEnd: cues[resolvedCueIndex].end,
+    captureText: cues[resolvedCueIndex].text || "",
     text: joinCueTexts(cues.slice(cueStartIndex, cueEndIndex + 1).map((cue) => cue.text))
   };
 }
@@ -1755,7 +1765,14 @@ function joinCueTexts(parts) {
 }
 
 async function captureSentenceVideoClip(cardContext, definition) {
-  const captureContext = cardContext && Number.isFinite(cardContext.start) && Number.isFinite(cardContext.end)
+  const captureContext = cardContext && Number.isFinite(cardContext.captureStart) && Number.isFinite(cardContext.captureEnd)
+    ? {
+      ...cardContext,
+      start: cardContext.captureStart,
+      end: cardContext.captureEnd,
+      text: cardContext.captureText || cardContext.text || overlayState.captionSignature || ""
+    }
+    : cardContext && Number.isFinite(cardContext.start) && Number.isFinite(cardContext.end)
     ? cardContext
     : {
       start: NaN,
@@ -1779,16 +1796,15 @@ async function captureSentenceVideoClip(cardContext, definition) {
     throw new Error("Chinese video capture v1 only works on pages with a directly accessible HTML5 video element.");
   }
 
-  const captureStream = typeof video.captureStream === "function"
-    ? video.captureStream.bind(video)
-    : typeof video.mozCaptureStream === "function"
-      ? video.mozCaptureStream.bind(video)
-      : null;
+  const captureStream = getVideoCaptureStream(video);
   if (!captureStream) {
     throw new Error("This player does not expose stream capture to the extension.");
   }
   if (typeof MediaRecorder === "undefined") {
     throw new Error("This browser does not support MediaRecorder for sentence capture.");
+  }
+  if (typeof HTMLCanvasElement === "undefined" || typeof HTMLCanvasElement.prototype.captureStream !== "function") {
+    throw new Error("This browser does not support composited sentence capture.");
   }
 
   await waitForVideoReady(video);
@@ -1801,6 +1817,7 @@ async function captureSentenceVideoClip(cardContext, definition) {
   };
 
   let stream = null;
+  let compositeSession = null;
   let recorder = null;
   const chunks = [];
 
@@ -1813,7 +1830,8 @@ async function captureSentenceVideoClip(cardContext, definition) {
     video.playbackRate = 1;
     await seekVideo(video, captureStart);
 
-    stream = captureStream();
+    compositeSession = createSentenceCaptureCompositeSession(video, captureContext, captureStream);
+    stream = compositeSession.stream;
     recorder = recorderConfig.mimeType
       ? new MediaRecorder(stream, { mimeType: recorderConfig.mimeType })
       : new MediaRecorder(stream);
@@ -1826,7 +1844,10 @@ async function captureSentenceVideoClip(cardContext, definition) {
     recorder.start(200);
 
     await playVideo(video);
-    await waitForVideoTime(video, captureEnd);
+    await Promise.race([
+      waitForVideoTime(video, captureEnd),
+      compositeSession.failurePromise
+    ]);
 
     if (recorder.state !== "inactive") {
       recorder.stop();
@@ -1852,6 +1873,9 @@ async function captureSentenceVideoClip(cardContext, definition) {
       } catch (error) {
         // ignore stop races
       }
+    }
+    if (compositeSession) {
+      compositeSession.stop();
     }
     if (stream) {
       for (const track of stream.getTracks()) {
@@ -1885,6 +1909,295 @@ async function captureSentenceVideoClip(cardContext, definition) {
       }
     }
   }
+}
+
+function getVideoCaptureStream(video) {
+  return typeof video.captureStream === "function"
+    ? video.captureStream.bind(video)
+    : typeof video.mozCaptureStream === "function"
+      ? video.mozCaptureStream.bind(video)
+      : null;
+}
+
+function createSentenceCaptureCompositeSession(video, captureContext, captureStream) {
+  const rawStream = captureStream();
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  if (!context) {
+    throw new Error("The browser could not create a canvas context for sentence capture.");
+  }
+
+  const { width, height } = getSentenceCaptureCanvasSize(video);
+  canvas.width = width;
+  canvas.height = height;
+
+  // Fail early when the page blocks drawing the video into a recordable canvas.
+  drawSentenceCaptureFrame(context, canvas, video, getSentenceCaptureCaptionText(video.currentTime, captureContext));
+  assertSentenceCaptureCanvasReadable(context);
+
+  let failureReject = null;
+  const failurePromise = new Promise((_, reject) => {
+    failureReject = reject;
+  });
+
+  let stopped = false;
+  let rafId = 0;
+
+  const fail = (error) => {
+    if (stopped || !failureReject) {
+      return;
+    }
+    stopped = true;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    failureReject(error);
+  };
+
+  const renderLoop = () => {
+    if (stopped) {
+      return;
+    }
+
+    try {
+      drawSentenceCaptureFrame(context, canvas, video, getSentenceCaptureCaptionText(video.currentTime, captureContext));
+    } catch (error) {
+      fail(normalizeSentenceCaptureCanvasError(error));
+      return;
+    }
+
+    rafId = requestAnimationFrame(renderLoop);
+  };
+
+  const canvasStream = canvas.captureStream(SENTENCE_CAPTURE_COMPOSITE_FPS);
+  const composedTracks = [...canvasStream.getVideoTracks(), ...rawStream.getAudioTracks()];
+  const stream = new MediaStream(composedTracks);
+
+  renderLoop();
+
+  return {
+    stream,
+    failurePromise,
+    stop() {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      for (const track of canvasStream.getTracks()) {
+        track.stop();
+      }
+      for (const track of rawStream.getTracks()) {
+        track.stop();
+      }
+    }
+  };
+}
+
+function getSentenceCaptureCanvasSize(video) {
+  let width = Math.max(1, Math.round(Number(video.videoWidth) || Number(video.clientWidth) || 1280));
+  let height = Math.max(1, Math.round(Number(video.videoHeight) || Number(video.clientHeight) || 720));
+
+  if (width > SENTENCE_CAPTURE_MAX_WIDTH_PX) {
+    const scale = SENTENCE_CAPTURE_MAX_WIDTH_PX / width;
+    width = Math.max(1, Math.round(width * scale));
+    height = Math.max(1, Math.round(height * scale));
+  }
+
+  return { width, height };
+}
+
+function getSentenceCaptureCaptionText(now, captureContext) {
+  const cues = overlayState.cues || [];
+  if (cues.length && Number.isFinite(now)) {
+    const context = findCueContext(cues, now);
+    const activeCue = context.activeIndex >= 0 ? cues[context.activeIndex] : null;
+    if (activeCue?.text) {
+      return activeCue.text;
+    }
+    return "";
+  }
+
+  return String(captureContext?.text || "");
+}
+
+function drawSentenceCaptureFrame(context, canvas, video, captionText) {
+  const width = canvas.width || 1;
+  const height = canvas.height || 1;
+
+  context.save();
+  context.fillStyle = "#000";
+  context.fillRect(0, 0, width, height);
+  context.drawImage(video, 0, 0, width, height);
+  context.restore();
+
+  const normalizedText = String(captionText || "").trim();
+  if (!normalizedText) {
+    return;
+  }
+
+  drawSentenceCaptureCaption(context, width, height, normalizedText);
+}
+
+function drawSentenceCaptureCaption(context, width, height, text) {
+  const fontSize = Math.max(22, Math.min(38, width * 0.022));
+  const lineHeight = fontSize * 1.35;
+  const paddingX = fontSize * 0.72;
+  const paddingY = fontSize * 0.32;
+  const maxBoxWidth = Math.min(width - 40, 1100);
+  const maxTextWidth = Math.max(80, maxBoxWidth - paddingX * 2);
+  const bottomOffset = Math.max(14, Math.min(52, height * 0.06));
+
+  context.save();
+  context.font = `700 ${fontSize}px "Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif`;
+
+  const lines = wrapSentenceCaptureText(context, text, maxTextWidth);
+  const measuredWidths = lines.map((line) => context.measureText(line || " ").width);
+  const contentWidth = measuredWidths.length ? Math.max(...measuredWidths) : 0;
+  const boxWidth = Math.min(maxBoxWidth, Math.max(contentWidth + paddingX * 2, fontSize * 3));
+  const boxHeight = Math.max(lineHeight + paddingY * 2, lines.length * lineHeight + paddingY * 2);
+  const boxLeft = Math.round((width - boxWidth) / 2);
+  const boxTop = Math.round(height - bottomOffset - boxHeight);
+  const radius = Math.max(12, fontSize * 0.36);
+
+  drawRoundedRectPath(context, boxLeft, boxTop, boxWidth, boxHeight, radius);
+  context.fillStyle = "rgba(2, 6, 23, 0.42)";
+  context.fill();
+  context.strokeStyle = "rgba(255, 255, 255, 0.12)";
+  context.lineWidth = Math.max(1, fontSize * 0.045);
+  context.stroke();
+
+  context.textAlign = "center";
+  context.textBaseline = "top";
+  context.fillStyle = "#fff";
+  context.strokeStyle = "rgba(0, 0, 0, 0.92)";
+  context.lineJoin = "round";
+  context.miterLimit = 2;
+  context.lineWidth = Math.max(2, fontSize * 0.12);
+  context.shadowColor = "rgba(0, 0, 0, 0.88)";
+  context.shadowBlur = Math.max(4, fontSize * 0.28);
+
+  let textTop = boxTop + paddingY;
+  for (const line of lines) {
+    const textLeft = width / 2;
+    context.strokeText(line, textLeft, textTop);
+    context.fillText(line, textLeft, textTop);
+    textTop += lineHeight;
+  }
+
+  context.restore();
+}
+
+function wrapSentenceCaptureText(context, text, maxWidth) {
+  const lines = [];
+  const parts = String(text || "").split(/\n/);
+
+  for (const part of parts) {
+    const tokens = tokenizeSentenceCaptureText(part);
+    let currentLine = "";
+
+    if (!tokens.length) {
+      lines.push("");
+      continue;
+    }
+
+    for (const token of tokens) {
+      const nextLine = `${currentLine}${token}`;
+      if (!currentLine || context.measureText(nextLine).width <= maxWidth) {
+        currentLine = nextLine;
+        continue;
+      }
+
+      const trimmedCurrentLine = currentLine.trim();
+      if (trimmedCurrentLine) {
+        lines.push(trimmedCurrentLine);
+      }
+
+      if (context.measureText(token).width <= maxWidth) {
+        currentLine = token.trimStart();
+        continue;
+      }
+
+      const tokenChunks = splitSentenceCaptureToken(context, token, maxWidth);
+      currentLine = tokenChunks.pop() || "";
+      lines.push(...tokenChunks);
+    }
+
+    lines.push(currentLine.trim());
+  }
+
+  const normalizedLines = lines.map((line) => line.trim()).filter((line, index, allLines) => line || index < allLines.length - 1);
+  return normalizedLines.length ? normalizedLines : [""];
+}
+
+function tokenizeSentenceCaptureText(text) {
+  if (!text) {
+    return [];
+  }
+
+  if (!/\s/.test(text)) {
+    return Array.from(text);
+  }
+
+  return String(text).match(/\S+\s*|\s+/g) || [text];
+}
+
+function splitSentenceCaptureToken(context, token, maxWidth) {
+  const chunks = [];
+  let currentChunk = "";
+
+  for (const char of Array.from(String(token || ""))) {
+    const nextChunk = `${currentChunk}${char}`;
+    if (!currentChunk || context.measureText(nextChunk).width <= maxWidth) {
+      currentChunk = nextChunk;
+      continue;
+    }
+
+    chunks.push(currentChunk.trim());
+    currentChunk = char;
+  }
+
+  if (currentChunk) {
+    chunks.push(currentChunk.trim());
+  }
+
+  return chunks.filter(Boolean);
+}
+
+function drawRoundedRectPath(context, x, y, width, height, radius) {
+  const normalizedRadius = Math.max(0, Math.min(radius, width / 2, height / 2));
+  context.beginPath();
+  context.moveTo(x + normalizedRadius, y);
+  context.lineTo(x + width - normalizedRadius, y);
+  context.quadraticCurveTo(x + width, y, x + width, y + normalizedRadius);
+  context.lineTo(x + width, y + height - normalizedRadius);
+  context.quadraticCurveTo(x + width, y + height, x + width - normalizedRadius, y + height);
+  context.lineTo(x + normalizedRadius, y + height);
+  context.quadraticCurveTo(x, y + height, x, y + height - normalizedRadius);
+  context.lineTo(x, y + normalizedRadius);
+  context.quadraticCurveTo(x, y, x + normalizedRadius, y);
+  context.closePath();
+}
+
+function assertSentenceCaptureCanvasReadable(context) {
+  try {
+    context.getImageData(0, 0, 1, 1);
+  } catch (error) {
+    throw normalizeSentenceCaptureCanvasError(error);
+  }
+}
+
+function normalizeSentenceCaptureCanvasError(error) {
+  if (error?.name === "SecurityError") {
+    return new Error("This site blocks composited clip capture, so the captions overlay cannot be burned into the recording here.");
+  }
+  return error instanceof Error
+    ? error
+    : new Error("The browser failed while compositing the sentence capture.");
 }
 
 function getPreferredRecorderConfig() {

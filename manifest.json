@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Jimaku Stream Overlay",
+  "name": "Cognito Miner",
   "version": "0.1.2",
-  "description": "Search Jimaku.cc for subtitles and overlay them on HTML5 video streams.",
+  "description": "A Chrome extension to extract and display subtitles, with support for multiple languages and customizable display options. One click sentence mining and translation.",
   "permissions": [
     "activeTab",
     "scripting",
@@ -19,7 +19,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Jimaku Stream Overlay"
+    "default_title": "Cognito Miner"
   },
   "content_scripts": [
     {
