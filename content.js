@@ -17,7 +17,10 @@ let overlayState = {
   definitionMetaEl: null,
   definitionBodyEl: null,
   definitionLinkEl: null,
+  definitionAddCardButtonEl: null,
+  definitionAddStatusEl: null,
   definitionAnchorEl: null,
+  currentDefinition: null,
   mountNaturalWidth: 0,
   cues: [],
   rafId: null,
@@ -806,12 +809,22 @@ function mountOverlay(target) {
     definitionLinkEl.target = "_blank";
     definitionLinkEl.rel = "noreferrer noopener";
 
+    const definitionAddCardButtonEl = document.createElement("button");
+    definitionAddCardButtonEl.type = "button";
+    definitionAddCardButtonEl.className = "jimaku-overlay-definition-add-card";
+    definitionAddCardButtonEl.textContent = "Add card";
+
+    const definitionAddStatusEl = document.createElement("div");
+    definitionAddStatusEl.className = "jimaku-overlay-definition-status";
+
     definitionHeadingWrapEl.appendChild(definitionTitleEl);
     definitionHeadingWrapEl.appendChild(definitionMetaEl);
     definitionHeaderEl.appendChild(definitionHeadingWrapEl);
     definitionHeaderEl.appendChild(definitionCloseEl);
     definitionCardEl.appendChild(definitionHeaderEl);
     definitionCardEl.appendChild(definitionBodyEl);
+    definitionCardEl.appendChild(definitionAddCardButtonEl);
+    definitionCardEl.appendChild(definitionAddStatusEl);
     definitionCardEl.appendChild(definitionLinkEl);
 
     headerEl.appendChild(headerTitleEl);
@@ -827,6 +840,7 @@ function mountOverlay(target) {
     root.addEventListener("click", handleOverlayInteraction);
     sidebarEl.addEventListener("click", handleOverlayInteraction);
     definitionCloseEl.addEventListener("click", closeDefinitionCard);
+    definitionAddCardButtonEl.addEventListener("click", addCurrentDefinitionAsCard);
 
     overlayState.video = anchor instanceof HTMLVideoElement ? anchor : null;
     overlayState.anchorEl = anchor;
@@ -843,6 +857,8 @@ function mountOverlay(target) {
     overlayState.definitionMetaEl = definitionMetaEl;
     overlayState.definitionBodyEl = definitionBodyEl;
     overlayState.definitionLinkEl = definitionLinkEl;
+    overlayState.definitionAddCardButtonEl = definitionAddCardButtonEl;
+    overlayState.definitionAddStatusEl = definitionAddStatusEl;
     overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
     overlayState.renderSignature = "";
     overlayState.captionSignature = "";
@@ -926,7 +942,10 @@ function teardownMountedLayout() {
   overlayState.definitionMetaEl = null;
   overlayState.definitionBodyEl = null;
   overlayState.definitionLinkEl = null;
+  overlayState.definitionAddCardButtonEl = null;
+  overlayState.definitionAddStatusEl = null;
   overlayState.definitionAnchorEl = null;
+  overlayState.currentDefinition = null;
   overlayState.mountNaturalWidth = 0;
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
@@ -1307,7 +1326,11 @@ async function openDefinitionCard(wordEl) {
     meta: "Looking up definition...",
     entries: [],
     sourceUrl: "",
-    sourceLabel: ""
+    sourceLabel: "",
+    canAddCard: false,
+    addCardStatus: "",
+    addCardStatusTone: "",
+    addCardButtonLabel: "Add card"
   }, wordEl);
 
   try {
@@ -1324,7 +1347,13 @@ async function openDefinitionCard(wordEl) {
       throw new Error(response?.error || "No definition found.");
     }
 
-    showDefinitionCard(response.definition, wordEl);
+    showDefinitionCard({
+      ...response.definition,
+      canAddCard: Array.isArray(response.definition.entries) && response.definition.entries.some((entry) => entry?.text),
+      addCardStatus: "",
+      addCardStatusTone: "",
+      addCardButtonLabel: "Add card"
+    }, wordEl);
   } catch (error) {
     if (requestId !== overlayState.definitionRequestId) {
       return;
@@ -1335,7 +1364,11 @@ async function openDefinitionCard(wordEl) {
       meta: error.message || "No definition found.",
       entries: [],
       sourceUrl: "",
-      sourceLabel: ""
+      sourceLabel: "",
+      canAddCard: false,
+      addCardStatus: "",
+      addCardStatusTone: "",
+      addCardButtonLabel: "Add card"
     }, wordEl);
   }
 }
@@ -1346,12 +1379,30 @@ function showDefinitionCard(definition, anchorEl) {
     definitionTitleEl,
     definitionMetaEl,
     definitionBodyEl,
-    definitionLinkEl
+    definitionLinkEl,
+    definitionAddCardButtonEl,
+    definitionAddStatusEl
   } = overlayState;
 
-  if (!definitionCardEl || !definitionTitleEl || !definitionMetaEl || !definitionBodyEl || !definitionLinkEl) {
+  if (
+    !definitionCardEl ||
+    !definitionTitleEl ||
+    !definitionMetaEl ||
+    !definitionBodyEl ||
+    !definitionLinkEl ||
+    !definitionAddCardButtonEl ||
+    !definitionAddStatusEl
+  ) {
     return;
   }
+
+  overlayState.currentDefinition = {
+    title: definition.title || "",
+    meta: definition.meta || "",
+    entries: Array.isArray(definition.entries) ? definition.entries : [],
+    sourceUrl: definition.sourceUrl || "",
+    sourceLabel: definition.sourceLabel || ""
+  };
 
   definitionTitleEl.textContent = definition.title || "Definition";
   definitionMetaEl.textContent = definition.meta || "";
@@ -1396,6 +1447,11 @@ function showDefinitionCard(definition, anchorEl) {
     definitionLinkEl.style.display = "none";
   }
 
+  definitionAddCardButtonEl.disabled = !definition.canAddCard;
+  definitionAddCardButtonEl.textContent = definition.addCardButtonLabel || "Add card";
+  definitionAddStatusEl.textContent = definition.addCardStatus || "";
+  definitionAddStatusEl.dataset.statusTone = definition.addCardStatusTone || "";
+
   definitionCardEl.setAttribute("aria-hidden", "false");
   positionDefinitionCard(anchorEl);
 }
@@ -1406,9 +1462,48 @@ function closeDefinitionCard() {
 
   overlayState.definitionRequestId += 1;
   overlayState.definitionAnchorEl = null;
+  overlayState.currentDefinition = null;
   cardEl.setAttribute("aria-hidden", "true");
   cardEl.style.left = "";
   cardEl.style.top = "";
+}
+
+async function addCurrentDefinitionAsCard() {
+  const definition = overlayState.currentDefinition;
+  const buttonEl = overlayState.definitionAddCardButtonEl;
+  const statusEl = overlayState.definitionAddStatusEl;
+  if (!definition || !buttonEl || !statusEl) {
+    return;
+  }
+
+  buttonEl.disabled = true;
+  buttonEl.textContent = "Adding...";
+  statusEl.textContent = "Saving to selected deck...";
+  statusEl.dataset.statusTone = "";
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "ADD_FLASHCARD_CARD",
+      payload: {
+        definition,
+        contextText: overlayState.captionSignature || "",
+        sourceMeta: overlayState.meta || null
+      }
+    });
+
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to add card.");
+    }
+
+    buttonEl.textContent = "Added";
+    statusEl.textContent = `Saved to ${response.selectedDeck?.title || "selected deck"}.`;
+    statusEl.dataset.statusTone = "success";
+  } catch (error) {
+    buttonEl.disabled = false;
+    buttonEl.textContent = "Add card";
+    statusEl.textContent = error.message || "Unable to add card.";
+    statusEl.dataset.statusTone = "error";
+  }
 }
 
 function positionDefinitionCard(anchorEl) {

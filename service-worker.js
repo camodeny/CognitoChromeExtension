@@ -1,15 +1,27 @@
+importScripts("env-config.js");
+
 const API_BASE = "https://jimaku.cc";
 const ANILIST_API = "https://graphql.anilist.co";
 const JISHO_API = "https://jisho.org/api/v1/search/words";
 const ENGLISH_DICTIONARY_API = "https://api.dictionaryapi.dev/api/v2/entries/en";
-const FLASHCARD_APP_BASE = "https://cognito.pendergrass.dev";
+const FLASHCARD_APP_BASE = getFlashcardAppBase();
 const TOP_FRAME_ID = 0;
 const AUTO_LOAD_SESSION_PREFIX = "autoLoadTab:";
 const AUTO_LOAD_RETRY_COOLDOWN_MS = 60000;
 const FLASHCARD_USER_STORAGE_KEY = "flashcardUser";
+const FLASHCARD_SELECTED_DECK_STORAGE_KEY = "flashcardSelectedDeck";
 const definitionCache = new Map();
 
 importScripts("youtube.js");
+
+function getFlashcardAppBase() {
+  const configuredUrl = globalThis.__JIMAKU_OVERLAY_ENV__?.flashcardAppBase;
+  if (typeof configuredUrl === "string" && configuredUrl.trim()) {
+    return configuredUrl.trim().replace(/\/+$/, "");
+  }
+
+  return "https://cognito.pendergrass.dev";
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "LOOKUP_DEFINITION") {
@@ -77,6 +89,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "FLASHCARD_LOGOUT") {
     clearFlashcardAuthUser()
       .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "GET_FLASHCARD_DECKS") {
+    getFlashcardDeckState()
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "SET_FLASHCARD_SELECTED_DECK") {
+    saveFlashcardSelectedDeck(message.payload || {})
+      .then((selectedDeck) => sendResponse({ ok: true, selectedDeck }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "ADD_FLASHCARD_CARD") {
+    addFlashcardCard(message.payload || {})
+      .then((result) => sendResponse({ ok: true, ...result }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
@@ -305,7 +338,10 @@ async function saveFlashcardAuthUser(user) {
 }
 
 async function clearFlashcardAuthUser() {
-  await chrome.storage.local.remove(FLASHCARD_USER_STORAGE_KEY);
+  await chrome.storage.local.remove([
+    FLASHCARD_USER_STORAGE_KEY,
+    FLASHCARD_SELECTED_DECK_STORAGE_KEY
+  ]);
 }
 
 function normalizeFlashcardUser(user) {
@@ -327,6 +363,394 @@ function normalizeFlashcardUser(user) {
     created_at: user.created_at || null,
     updated_at: user.updated_at || null
   };
+}
+
+function normalizeFlashcardDeck(deck) {
+  if (!deck || typeof deck !== "object") {
+    return null;
+  }
+
+  const id = deck.id == null ? "" : String(deck.id).trim();
+  const titleSource = typeof deck.title === "string" ? deck.title : deck.name;
+  const title = typeof titleSource === "string" ? titleSource.trim() : "";
+
+  if (!id || !title) {
+    return null;
+  }
+
+  return {
+    id,
+    title,
+    language: typeof deck.language === "string" ? deck.language.trim() : "",
+    source: typeof deck.source === "string" ? deck.source.trim() : "",
+    cardCount: Number.isFinite(Number(deck.card_count))
+      ? Number(deck.card_count)
+      : Number.isFinite(Number(deck.cardCount))
+        ? Number(deck.cardCount)
+        : null
+  };
+}
+
+function normalizeFlashcardModel(model) {
+  if (!model || typeof model !== "object") {
+    return null;
+  }
+
+  const id = model.id == null ? "" : String(model.id).trim();
+  const name = typeof model.name === "string" ? model.name.trim() : "";
+  const fields = Array.isArray(model.fields)
+    ? model.fields.map((field) => String(field || "").trim()).filter(Boolean)
+    : [];
+
+  if (!id || !fields.length) {
+    return null;
+  }
+
+  return {
+    id,
+    name,
+    isCloze: !!model.is_cloze,
+    fields
+  };
+}
+
+async function getFlashcardDeckState() {
+  const user = await getFlashcardAuthUser();
+  if (!user?.id) {
+    return {
+      decks: [],
+      selectedDeck: null
+    };
+  }
+
+  const payload = await fetchFlashcardJson(`/api/decks?user_id=${encodeURIComponent(user.id)}`);
+  if (!payload.ok) {
+    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
+  }
+
+  const decks = Array.isArray(payload.decks)
+    ? payload.decks.map(normalizeFlashcardDeck).filter(Boolean)
+    : [];
+  const selectedDeck = await resolveFlashcardSelectedDeck(user.id, decks);
+
+  return { decks, selectedDeck };
+}
+
+async function resolveFlashcardSelectedDeck(userId, decks) {
+  const stored = await chrome.storage.local.get(FLASHCARD_SELECTED_DECK_STORAGE_KEY);
+  const selectedDeck = normalizeStoredFlashcardSelectedDeck(
+    stored?.[FLASHCARD_SELECTED_DECK_STORAGE_KEY]
+  );
+
+  const matchingStoredDeck = selectedDeck?.userId === String(userId)
+    ? decks.find((deck) => deck.id === selectedDeck.id) || null
+    : null;
+
+  if (matchingStoredDeck) {
+    const normalizedSelection = {
+      ...matchingStoredDeck,
+      userId: String(userId)
+    };
+    await chrome.storage.local.set({
+      [FLASHCARD_SELECTED_DECK_STORAGE_KEY]: normalizedSelection
+    });
+    return normalizedSelection;
+  }
+
+  if (!decks.length) {
+    await chrome.storage.local.remove(FLASHCARD_SELECTED_DECK_STORAGE_KEY);
+    return null;
+  }
+
+  const fallbackSelection = {
+    ...decks[0],
+    userId: String(userId)
+  };
+  await chrome.storage.local.set({
+    [FLASHCARD_SELECTED_DECK_STORAGE_KEY]: fallbackSelection
+  });
+  return fallbackSelection;
+}
+
+function normalizeStoredFlashcardSelectedDeck(value) {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const deck = normalizeFlashcardDeck(value);
+  const userId = value.userId == null ? "" : String(value.userId).trim();
+  if (!deck || !userId) {
+    return null;
+  }
+
+  return {
+    ...deck,
+    userId
+  };
+}
+
+async function saveFlashcardSelectedDeck({ deckId }) {
+  const user = await getFlashcardAuthUser();
+  if (!user?.id) {
+    throw new Error("Sign in to choose a flashcard deck.");
+  }
+
+  const normalizedDeckId = String(deckId || "").trim();
+  if (!normalizedDeckId) {
+    throw new Error("Choose a flashcard deck.");
+  }
+
+  const { decks } = await getFlashcardDeckState();
+  const matchingDeck = decks.find((deck) => deck.id === normalizedDeckId);
+  if (!matchingDeck) {
+    throw new Error("The selected deck is no longer available.");
+  }
+
+  const selectedDeck = {
+    ...matchingDeck,
+    userId: user.id
+  };
+
+  await chrome.storage.local.set({
+    [FLASHCARD_SELECTED_DECK_STORAGE_KEY]: selectedDeck
+  });
+
+  return selectedDeck;
+}
+
+async function addFlashcardCard({ definition, contextText, sourceMeta }) {
+  const user = await getFlashcardAuthUser();
+  if (!user?.id) {
+    throw new Error("Sign in to add cards.");
+  }
+
+  const { selectedDeck } = await getFlashcardDeckState();
+  if (!selectedDeck?.id) {
+    throw new Error("Choose a flashcard deck first.");
+  }
+
+  const model = await getPreferredFlashcardModel(selectedDeck.id, user.id);
+  if (!model) {
+    throw new Error("No usable note type found for the selected deck.");
+  }
+
+  const fields = buildFlashcardFields({
+    model,
+    definition,
+    contextText,
+    sourceMeta
+  });
+
+  const payload = await fetchFlashcardJson(`/api/decks/${encodeURIComponent(selectedDeck.id)}/cards`, {
+    method: "POST",
+    body: {
+      user_id: user.id,
+      model_id: model.id,
+      fields
+    }
+  });
+
+  if (!payload.ok) {
+    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
+  }
+
+  return {
+    selectedDeck,
+    model,
+    cards: Array.isArray(payload.data?.cards) ? payload.data.cards : [],
+    note: payload.data?.note || null
+  };
+}
+
+async function getPreferredFlashcardModel(deckId, userId) {
+  const payload = await fetchFlashcardJson(
+    `/api/decks/${encodeURIComponent(deckId)}/models?user_id=${encodeURIComponent(userId)}`
+  );
+  if (!payload.ok) {
+    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
+  }
+
+  const models = Array.isArray(payload.data?.models)
+    ? payload.data.models.map(normalizeFlashcardModel).filter(Boolean)
+    : [];
+
+  if (!models.length) {
+    return null;
+  }
+
+  const exactFrontBack = models.find(
+    (model) => model.fields.includes("Front") && model.fields.includes("Back")
+  );
+  if (exactFrontBack) {
+    return exactFrontBack;
+  }
+
+  const nonClozeTwoField = models.find((model) => !model.isCloze && model.fields.length >= 2);
+  if (nonClozeTwoField) {
+    return nonClozeTwoField;
+  }
+
+  return models[0];
+}
+
+function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
+  const normalizedDefinition = normalizeDefinitionForCard(definition);
+  const backContent = buildFlashcardBackContent({
+    definition: normalizedDefinition,
+    contextText,
+    sourceMeta
+  });
+
+  const fields = {};
+  for (const fieldName of model.fields) {
+    fields[fieldName] = "";
+  }
+
+  if (model.isCloze) {
+    const clozeField = model.fields[0];
+    const extraField = model.fields[1] || model.fields[0];
+    fields[clozeField] = buildClozeFront(normalizedDefinition.title, contextText);
+    if (extraField !== clozeField) {
+      fields[extraField] = backContent;
+    }
+    return fields;
+  }
+
+  const frontField = pickFieldName(model.fields, ["Front", "Expression", "Word", "Term"]) || model.fields[0];
+  const backField = pickFieldName(model.fields, ["Back", "Meaning", "Definition", "Answer"]) || model.fields[1] || model.fields[0];
+
+  fields[frontField] = normalizedDefinition.title;
+  if (backField !== frontField) {
+    fields[backField] = backContent;
+  }
+
+  if (model.fields.length > 2) {
+    const notesField = model.fields.find((field) => ![frontField, backField].includes(field));
+    if (notesField && !fields[notesField]) {
+      fields[notesField] = buildFlashcardNotes(sourceMeta);
+    }
+  }
+
+  return fields;
+}
+
+function normalizeDefinitionForCard(definition) {
+  const title = typeof definition?.title === "string" ? definition.title.trim() : "";
+  const meta = typeof definition?.meta === "string" ? definition.meta.trim() : "";
+  const entries = Array.isArray(definition?.entries)
+    ? definition.entries
+      .map((entry) => ({
+        label: typeof entry?.label === "string" ? entry.label.trim() : "",
+        text: typeof entry?.text === "string" ? entry.text.trim() : ""
+      }))
+      .filter((entry) => entry.text)
+    : [];
+
+  if (!title) {
+    throw new Error("Choose a word with a loaded definition first.");
+  }
+
+  if (!entries.length) {
+    throw new Error("No definition text is available to add yet.");
+  }
+
+  return {
+    title,
+    meta,
+    entries
+  };
+}
+
+function buildFlashcardBackContent({ definition, contextText, sourceMeta }) {
+  const sections = [];
+
+  if (definition.meta) {
+    sections.push(`<div><em>${escapeFlashcardHtml(definition.meta)}</em></div>`);
+  }
+
+  if (definition.entries.length) {
+    const items = definition.entries
+      .map((entry) => {
+        const label = entry.label ? `<strong>${escapeFlashcardHtml(entry.label)}:</strong> ` : "";
+        return `<li>${label}${escapeFlashcardHtml(entry.text)}</li>`;
+      })
+      .join("");
+    sections.push(`<ul>${items}</ul>`);
+  }
+
+  const normalizedContextText = String(contextText || "").trim();
+  if (normalizedContextText) {
+    sections.push(
+      `<div><strong>Context:</strong> ${escapeFlashcardHtml(normalizedContextText)}</div>`
+    );
+  }
+
+  const notes = buildFlashcardNotes(sourceMeta);
+  if (notes) {
+    sections.push(`<div><strong>Source:</strong> ${escapeFlashcardHtml(notes)}</div>`);
+  }
+
+  return sections.join("");
+}
+
+function buildFlashcardNotes(sourceMeta) {
+  if (!sourceMeta || typeof sourceMeta !== "object") {
+    return "";
+  }
+
+  const parts = [];
+  const entryName = typeof sourceMeta.entryName === "string" ? sourceMeta.entryName.trim() : "";
+  const episode = sourceMeta.episode == null ? "" : String(sourceMeta.episode).trim();
+  const fileName = typeof sourceMeta.fileName === "string" ? sourceMeta.fileName.trim() : "";
+
+  if (entryName) {
+    parts.push(entryName);
+  }
+  if (episode) {
+    parts.push(`Episode ${episode}`);
+  }
+  if (fileName) {
+    parts.push(fileName);
+  }
+
+  return parts.join(" • ");
+}
+
+function buildClozeFront(title, contextText) {
+  const normalizedTitle = String(title || "").trim();
+  const normalizedContext = String(contextText || "").trim();
+  if (!normalizedContext) {
+    return `{{c1::${normalizedTitle}}}`;
+  }
+
+  const escapedTitle = normalizedTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = normalizedContext.match(new RegExp(escapedTitle, "i"));
+  if (!match) {
+    return `${normalizedContext}<br>{{c1::${normalizedTitle}}}`;
+  }
+
+  return `${normalizedContext.slice(0, match.index)}{{c1::${match[0]}}}${normalizedContext.slice(match.index + match[0].length)}`;
+}
+
+function pickFieldName(fieldNames, preferredNames) {
+  for (const preferredName of preferredNames) {
+    const exactMatch = fieldNames.find((fieldName) => fieldName === preferredName);
+    if (exactMatch) {
+      return exactMatch;
+    }
+  }
+
+  const lowered = preferredNames.map((name) => name.toLowerCase());
+  return fieldNames.find((fieldName) => lowered.includes(fieldName.toLowerCase())) || "";
+}
+
+function escapeFlashcardHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 async function loginOrRegisterFlashcardUser({ email, password }) {
@@ -361,13 +785,28 @@ async function loginOrRegisterFlashcardUser({ email, password }) {
 }
 
 async function postFlashcardAuth(path, body) {
-  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+  const { response, data } = await fetchFlashcardJson(path, {
     method: "POST",
+    body
+  });
+
+  return {
+    status: response.status,
+    ok: response.ok && !!data?.ok,
+    user: data?.user || null,
+    error: data?.error || "",
+    message: data?.message || ""
+  };
+}
+
+async function fetchFlashcardJson(path, options = {}) {
+  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+    method: options.method || "GET",
     headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json"
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {})
     },
-    body: JSON.stringify(body)
+    body: options.body ? JSON.stringify(options.body) : undefined
   });
 
   let data = {};
@@ -378,11 +817,14 @@ async function postFlashcardAuth(path, body) {
   }
 
   return {
+    response,
+    data,
     status: response.status,
     ok: response.ok && !!data?.ok,
-    user: data?.user || null,
     error: data?.error || "",
-    message: data?.message || ""
+    message: data?.message || "",
+    user: data?.user || null,
+    decks: data?.decks || null
   };
 }
 

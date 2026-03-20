@@ -58,6 +58,21 @@
         font-size: 13px;
         color: #111827;
       }
+      .inline-action-row {
+        display: flex;
+        gap: 8px;
+        align-items: end;
+      }
+      .inline-action-row .row {
+        flex: 1;
+        margin-bottom: 0;
+      }
+      .deck-meta {
+        margin: 8px 0 0;
+        font-size: 11px;
+        color: #6b7280;
+        line-height: 1.4;
+      }
       .auth-user strong {
         display: block;
         margin-bottom: 2px;
@@ -161,6 +176,16 @@
 
       <div id="authLoggedIn" class="hidden">
         <p id="authUser" class="auth-user"></p>
+        <div class="inline-action-row">
+          <div class="row">
+            <label for="flashcardDeckSelect">Selected deck</label>
+            <select id="flashcardDeckSelect" disabled>
+              <option value="">Loading decks...</option>
+            </select>
+          </div>
+          <button id="refreshFlashcardDecksBtn" class="secondary" type="button">Refresh</button>
+        </div>
+        <p id="flashcardDeckMeta" class="deck-meta"></p>
         <div class="buttons">
           <button id="openFlashcardAppBtn" class="secondary">Open app</button>
           <button id="logoutBtn" class="secondary">Sign out</button>
@@ -210,6 +235,7 @@
       On YouTube watch pages, the popup uses the video's own captions. On other pages, it uses Jimaku. ASS/SSA styling is still simplified to plain timed text.
     </p>
 
+    <script src="env-config.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

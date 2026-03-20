@@ -1,5 +1,5 @@
 const TOP_FRAME_ID = 0;
-const FLASHCARD_APP_URL = "https://cognito.pendergrass.dev";
+const FLASHCARD_APP_URL = getFlashcardAppUrl();
 const $ = (id) => document.getElementById(id);
 
 const apiKeyInput = $("apiKey");
@@ -11,6 +11,9 @@ const flashcardPasswordInput = $("flashcardPassword");
 const authLoggedOutEl = $("authLoggedOut");
 const authLoggedInEl = $("authLoggedIn");
 const authUserEl = $("authUser");
+const flashcardDeckSelectEl = $("flashcardDeckSelect");
+const refreshFlashcardDecksBtn = $("refreshFlashcardDecksBtn");
+const flashcardDeckMetaEl = $("flashcardDeckMeta");
 const loginBtn = $("loginBtn");
 const logoutBtn = $("logoutBtn");
 const openFlashcardAppBtn = $("openFlashcardAppBtn");
@@ -30,6 +33,17 @@ const toggleBtn = $("toggleBtn");
 let pageMode = "default";
 let youtubeTrackOptions = [];
 let flashcardUser = null;
+let flashcardDecks = [];
+let selectedFlashcardDeckId = "";
+
+function getFlashcardAppUrl() {
+  const configuredUrl = globalThis.__JIMAKU_OVERLAY_ENV__?.flashcardAppBase;
+  if (typeof configuredUrl === "string" && configuredUrl.trim()) {
+    return configuredUrl.trim().replace(/\/+$/, "");
+  }
+
+  return "https://cognito.pendergrass.dev";
+}
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
@@ -46,6 +60,12 @@ function renderFlashcardAuthState() {
   } else {
     authUserEl.textContent = "";
   }
+
+  if (!isSignedIn) {
+    flashcardDeckMetaEl.textContent = "";
+  }
+
+  renderFlashcardDeckState();
 }
 
 function setFlashcardAuthBusy(isBusy) {
@@ -55,6 +75,66 @@ function setFlashcardAuthBusy(isBusy) {
   logoutBtn.disabled = isBusy;
   openFlashcardAppBtn.disabled = isBusy;
   loginBtn.textContent = isBusy ? "Signing in..." : "Sign in or create account";
+}
+
+function renderFlashcardDeckState() {
+  const isSignedIn = !!flashcardUser?.id;
+  const selectedDeck = flashcardDecks.find((deck) => deck.id === selectedFlashcardDeckId) || null;
+
+  flashcardDeckSelectEl.replaceChildren();
+
+  if (!isSignedIn) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "Sign in to load decks";
+    flashcardDeckSelectEl.appendChild(option);
+    flashcardDeckSelectEl.disabled = true;
+    refreshFlashcardDecksBtn.disabled = true;
+    flashcardDeckMetaEl.textContent = "";
+    return;
+  }
+
+  if (!flashcardDecks.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No decks found";
+    flashcardDeckSelectEl.appendChild(option);
+    flashcardDeckSelectEl.disabled = true;
+    flashcardDeckMetaEl.textContent = "Create a deck in Cognito Lingua, then refresh.";
+    return;
+  }
+
+  for (const deck of flashcardDecks) {
+    const option = document.createElement("option");
+    option.value = deck.id;
+    option.textContent = deck.title;
+    option.selected = deck.id === selectedFlashcardDeckId;
+    flashcardDeckSelectEl.appendChild(option);
+  }
+
+  flashcardDeckSelectEl.disabled = false;
+  flashcardDeckMetaEl.textContent = selectedDeck
+    ? formatFlashcardDeckMeta(selectedDeck)
+    : "Choose which deck the extension should use for future card adds.";
+}
+
+function setFlashcardDeckBusy(isBusy) {
+  refreshFlashcardDecksBtn.disabled = isBusy || !flashcardUser?.id;
+  flashcardDeckSelectEl.disabled = isBusy || !flashcardUser?.id || flashcardDecks.length === 0;
+}
+
+function formatFlashcardDeckMeta(deck) {
+  const parts = [];
+  if (deck.language) {
+    parts.push(deck.language);
+  }
+  if (deck.source) {
+    parts.push(deck.source.replace(/_/g, " "));
+  }
+  if (Number.isFinite(deck.cardCount)) {
+    parts.push(`${deck.cardCount} cards`);
+  }
+  return parts.length ? parts.join(" • ") : "Deck selected for future card adds.";
 }
 
 function escapeHtml(value) {
@@ -231,6 +311,77 @@ async function refreshFlashcardAuthUser() {
 
   flashcardUser = response.user || null;
   renderFlashcardAuthState();
+}
+
+async function refreshFlashcardDecks({ showStatus = false } = {}) {
+  if (!flashcardUser?.id) {
+    flashcardDecks = [];
+    selectedFlashcardDeckId = "";
+    renderFlashcardDeckState();
+    return;
+  }
+
+  setFlashcardDeckBusy(true);
+  flashcardDeckMetaEl.textContent = "Loading decks...";
+
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "GET_FLASHCARD_DECKS" });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to load decks.");
+    }
+
+    flashcardDecks = Array.isArray(response.decks) ? response.decks : [];
+    selectedFlashcardDeckId = response.selectedDeck?.id || "";
+    renderFlashcardDeckState();
+
+    if (showStatus) {
+      if (selectedFlashcardDeckId) {
+        const selectedDeck = flashcardDecks.find((deck) => deck.id === selectedFlashcardDeckId);
+        setStatus(`Flashcard deck ready: ${selectedDeck?.title || "Selected deck"}.`);
+      } else {
+        setStatus("No flashcard decks found for this account.");
+      }
+    }
+  } catch (error) {
+    flashcardDecks = [];
+    selectedFlashcardDeckId = "";
+    renderFlashcardDeckState();
+    flashcardDeckMetaEl.textContent = error.message || "Unable to load decks.";
+    if (showStatus) {
+      setStatus(`Deck load failed: ${error.message}`, true);
+    }
+  } finally {
+    setFlashcardDeckBusy(false);
+  }
+}
+
+async function updateSelectedFlashcardDeck() {
+  const deckId = flashcardDeckSelectEl.value;
+  if (!flashcardUser?.id || !deckId) {
+    return;
+  }
+
+  setFlashcardDeckBusy(true);
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "SET_FLASHCARD_SELECTED_DECK",
+      payload: { deckId }
+    });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Unable to save flashcard deck.");
+    }
+
+    selectedFlashcardDeckId = response.selectedDeck?.id || deckId;
+    renderFlashcardDeckState();
+    const selectedDeck = flashcardDecks.find((deck) => deck.id === selectedFlashcardDeckId);
+    setStatus(`Selected flashcard deck: ${selectedDeck?.title || "Deck"}.`);
+  } catch (error) {
+    renderFlashcardDeckState();
+    setStatus(`Deck selection failed: ${error.message}`, true);
+  } finally {
+    setFlashcardDeckBusy(false);
+  }
 }
 
 async function refreshOverlayState() {
@@ -425,8 +576,11 @@ async function loginToFlashcardApp() {
     }
 
     flashcardUser = response.user || null;
+    flashcardDecks = [];
+    selectedFlashcardDeckId = "";
     flashcardPasswordInput.value = "";
     renderFlashcardAuthState();
+    await refreshFlashcardDecks();
     setStatus(`Signed in to Cognito Lingua as ${flashcardUser?.email || email}.`);
   } catch (error) {
     setStatus(`Flashcard login failed: ${error.message}`, true);
@@ -445,6 +599,8 @@ async function logoutFromFlashcardApp() {
     }
 
     flashcardUser = null;
+    flashcardDecks = [];
+    selectedFlashcardDeckId = "";
     flashcardPasswordInput.value = "";
     renderFlashcardAuthState();
     setStatus("Signed out of Cognito Lingua.");
@@ -467,6 +623,10 @@ $("clearBtn").addEventListener("click", clearOverlay);
 loginBtn.addEventListener("click", loginToFlashcardApp);
 logoutBtn.addEventListener("click", logoutFromFlashcardApp);
 openFlashcardAppBtn.addEventListener("click", openFlashcardApp);
+refreshFlashcardDecksBtn.addEventListener("click", () => {
+  refreshFlashcardDecks({ showStatus: true });
+});
+flashcardDeckSelectEl.addEventListener("change", updateSelectedFlashcardDeck);
 flashcardEmailInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     loginToFlashcardApp();
@@ -496,6 +656,7 @@ async function initPopup() {
   try {
     await restoreSettings();
     await refreshFlashcardAuthUser();
+    await refreshFlashcardDecks();
     if (pageMode === "youtube") {
       await refreshYouTubeTrackOptions();
     }
