@@ -21,6 +21,7 @@ let overlayState = {
   definitionAddStatusEl: null,
   definitionAnchorEl: null,
   currentDefinition: null,
+  currentCardContext: null,
   mountNaturalWidth: 0,
   cues: [],
   rafId: null,
@@ -32,12 +33,14 @@ let overlayState = {
   remotePlayback: { currentTime: 0, paused: true, seenAt: 0 },
   renderSignature: "",
   captionSignature: "",
+  captionCueIndex: -1,
   noticeTimerId: null,
   definitionRequestId: 0,
   remountRafId: null,
   pendingMountTargetEl: null,
   mountInProgress: false,
-  positionRafId: null
+  positionRafId: null,
+  activeCueIndex: -1
 };
 
 const FRAME_HEARTBEAT_MS = 250;
@@ -50,6 +53,9 @@ const SIDEBAR_CONTEXT_AFTER = 4;
 const PAGE_METADATA_POLL_MS = 2000;
 const HAS_INTL_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function";
 const LOOKUP_SEGMENTERS = new Map();
+const SENTENCE_CAPTURE_MAX_DURATION_S = 20;
+const SENTENCE_CAPTURE_BOUNDARY_GAP_S = 1.25;
+const SENTENCE_CAPTURE_PADDING_S = 0.15;
 
 document.addEventListener("pointerdown", handleDocumentPointerDown, true);
 document.addEventListener("keydown", handleDocumentKeyDown, true);
@@ -861,6 +867,9 @@ function mountOverlay(target) {
     overlayState.mountNaturalWidth = Math.max(0, mountRect.width);
     overlayState.renderSignature = "";
     overlayState.captionSignature = "";
+    overlayState.captionCueIndex = -1;
+    overlayState.currentCardContext = null;
+    overlayState.activeCueIndex = -1;
 
     updateOverlayHeader();
     updateSidebarVisibility();
@@ -948,6 +957,9 @@ function teardownMountedLayout() {
   overlayState.mountNaturalWidth = 0;
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
+  overlayState.captionCueIndex = -1;
+  overlayState.currentCardContext = null;
+  overlayState.activeCueIndex = -1;
   overlayState.mountInProgress = false;
 }
 
@@ -1125,14 +1137,16 @@ function renderCue() {
   }
 
   if (!Number.isFinite(now)) {
-    renderBottomCaption("");
+    overlayState.activeCueIndex = -1;
+    renderBottomCaption("", -1);
     renderSidebarState(null, -1, 0);
     return;
   }
 
   const context = findCueContext(cues, now);
   const activeCue = context.activeIndex >= 0 ? cues[context.activeIndex] : null;
-  renderBottomCaption(activeCue ? activeCue.text : "");
+  overlayState.activeCueIndex = context.activeIndex;
+  renderBottomCaption(activeCue ? activeCue.text : "", context.activeIndex);
   renderSidebarState(now, context.activeIndex, context.focusIndex);
 }
 
@@ -1153,6 +1167,9 @@ function clearOverlay(removeNode = true) {
   }
   overlayState.renderSignature = "";
   overlayState.captionSignature = "";
+  overlayState.captionCueIndex = -1;
+  overlayState.currentCardContext = null;
+  overlayState.activeCueIndex = -1;
 }
 
 function buildLoadNoticeMessage(meta) {
@@ -1211,11 +1228,12 @@ function updateSidebarVisibility() {
   overlayState.renderSignature = "";
 }
 
-function renderInteractiveText(container, text) {
+function renderInteractiveText(container, text, options = {}) {
   if (!container) return;
 
   const fragment = document.createDocumentFragment();
   const segments = segmentSubtitleText(text, overlayState.meta);
+  const cueIndex = Number.isInteger(options.cueIndex) ? options.cueIndex : null;
 
   for (const segment of segments) {
     if (segment.type === "newline") {
@@ -1232,6 +1250,9 @@ function renderInteractiveText(container, text) {
     wordEl.type = "button";
     wordEl.className = "jimaku-overlay-word";
     wordEl.dataset.lookupWord = segment.lookup;
+    if (cueIndex != null) {
+      wordEl.dataset.cueIndex = String(cueIndex);
+    }
     wordEl.textContent = segment.text;
     fragment.appendChild(wordEl);
   }
@@ -1406,6 +1427,7 @@ async function openDefinitionCard(wordEl) {
 
   const requestId = ++overlayState.definitionRequestId;
   overlayState.definitionAnchorEl = wordEl;
+  overlayState.currentCardContext = buildSentenceCardContext(parseCueIndex(wordEl?.dataset.cueIndex));
   showDefinitionCard({
     title: query,
     meta: "Looking up definition...",
@@ -1552,6 +1574,7 @@ function closeDefinitionCard() {
   overlayState.definitionRequestId += 1;
   overlayState.definitionAnchorEl = null;
   overlayState.currentDefinition = null;
+  overlayState.currentCardContext = null;
   cardEl.setAttribute("aria-hidden", "true");
   cardEl.style.left = "";
   cardEl.style.top = "";
@@ -1559,6 +1582,7 @@ function closeDefinitionCard() {
 
 async function addCurrentDefinitionAsCard() {
   const definition = overlayState.currentDefinition;
+  const cardContext = overlayState.currentCardContext;
   const buttonEl = overlayState.definitionAddCardButtonEl;
   const statusEl = overlayState.definitionAddStatusEl;
   if (!definition || !buttonEl || !statusEl) {
@@ -1571,14 +1595,35 @@ async function addCurrentDefinitionAsCard() {
   statusEl.dataset.statusTone = "";
 
   try {
-    const response = await chrome.runtime.sendMessage({
-      type: "ADD_FLASHCARD_CARD",
-      payload: {
-        definition,
-        contextText: overlayState.captionSignature || "",
-        sourceMeta: overlayState.meta || null
-      }
-    });
+    let response;
+    if (shouldUseChineseSentenceCapture(definition, overlayState.meta)) {
+      statusEl.textContent = "Recording sentence clip...";
+      const capture = await captureSentenceVideoClip(cardContext, definition);
+
+      statusEl.textContent = "Uploading card and clip...";
+      response = await chrome.runtime.sendMessage({
+        type: "ADD_FLASHCARD_CARD_WITH_MEDIA",
+        payload: {
+          definition,
+          contextText: cardContext?.text || overlayState.captionSignature || "",
+          sourceMeta: overlayState.meta || null,
+          media: {
+            bytes: Array.from(new Uint8Array(await capture.blob.arrayBuffer())),
+            mimeType: capture.mimeType,
+            fileName: capture.fileName
+          }
+        }
+      });
+    } else {
+      response = await chrome.runtime.sendMessage({
+        type: "ADD_FLASHCARD_CARD",
+        payload: {
+          definition,
+          contextText: overlayState.captionSignature || "",
+          sourceMeta: overlayState.meta || null
+        }
+      });
+    }
 
     if (!response?.ok) {
       throw new Error(response?.error || "Unable to add card.");
@@ -1593,6 +1638,443 @@ async function addCurrentDefinitionAsCard() {
     statusEl.textContent = error.message || "Unable to add card.";
     statusEl.dataset.statusTone = "error";
   }
+}
+
+function parseCueIndex(value) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+function shouldUseChineseSentenceCapture(definition, sourceMeta) {
+  if (!definition || typeof definition !== "object") {
+    return false;
+  }
+
+  const definitionLanguage = String(definition.language || "").trim().toLowerCase();
+  if (definitionLanguage === "chinese") {
+    return true;
+  }
+
+  const hintedLocale = normalizeLookupSegmenterLocale(
+    sourceMeta?.languageCode || sourceMeta?.language || inferSubtitleLanguageCodeFromFileName(sourceMeta?.fileName)
+  );
+  return hintedLocale === "zh" && hasHanCharacters(definition.title || "");
+}
+
+function buildSentenceCardContext(cueIndex) {
+  const { cues } = overlayState;
+  const resolvedCueIndex = Number.isInteger(cueIndex) && cueIndex >= 0
+    ? cueIndex
+    : overlayState.activeCueIndex;
+
+  if (!cues.length || resolvedCueIndex < 0 || resolvedCueIndex >= cues.length) {
+    return {
+      cueStartIndex: -1,
+      cueEndIndex: -1,
+      start: NaN,
+      end: NaN,
+      text: overlayState.captionSignature || ""
+    };
+  }
+
+  let cueStartIndex = resolvedCueIndex;
+  while (cueStartIndex > 0) {
+    const previousCue = cues[cueStartIndex - 1];
+    const nextSpanStart = previousCue.start;
+    const prospectiveDuration = cues[resolvedCueIndex].end - nextSpanStart;
+    if (prospectiveDuration > SENTENCE_CAPTURE_MAX_DURATION_S) {
+      break;
+    }
+    if (hasSentenceBoundaryBetween(previousCue, cues[cueStartIndex])) {
+      break;
+    }
+    cueStartIndex -= 1;
+  }
+
+  let cueEndIndex = resolvedCueIndex;
+  while (cueEndIndex < cues.length - 1) {
+    const currentCue = cues[cueEndIndex];
+    const nextCue = cues[cueEndIndex + 1];
+    const prospectiveDuration = nextCue.end - cues[cueStartIndex].start;
+    if (prospectiveDuration > SENTENCE_CAPTURE_MAX_DURATION_S) {
+      break;
+    }
+    if (textEndsSentence(currentCue.text) || hasSentenceBoundaryBetween(currentCue, nextCue)) {
+      break;
+    }
+    cueEndIndex += 1;
+  }
+
+  return {
+    cueStartIndex,
+    cueEndIndex,
+    start: cues[cueStartIndex].start,
+    end: cues[cueEndIndex].end,
+    text: joinCueTexts(cues.slice(cueStartIndex, cueEndIndex + 1).map((cue) => cue.text))
+  };
+}
+
+function hasSentenceBoundaryBetween(leftCue, rightCue) {
+  if (!leftCue || !rightCue) {
+    return true;
+  }
+
+  if (textEndsSentence(leftCue.text)) {
+    return true;
+  }
+
+  return Number(rightCue.start) - Number(leftCue.end) > SENTENCE_CAPTURE_BOUNDARY_GAP_S;
+}
+
+function textEndsSentence(text) {
+  return /[。！？!?]["'”’」』》〉】\]\)]*\s*$/.test(String(text || "").trim());
+}
+
+function joinCueTexts(parts) {
+  let result = "";
+
+  for (const part of parts) {
+    const normalizedPart = String(part || "").replace(/\s*\n\s*/g, "").trim();
+    if (!normalizedPart) {
+      continue;
+    }
+    if (!result) {
+      result = normalizedPart;
+      continue;
+    }
+
+    const previousChar = result.slice(-1);
+    const nextChar = normalizedPart.charAt(0);
+    if (/[A-Za-z0-9]/.test(previousChar) && /[A-Za-z0-9]/.test(nextChar)) {
+      result += " ";
+    }
+    result += normalizedPart;
+  }
+
+  return result;
+}
+
+async function captureSentenceVideoClip(cardContext, definition) {
+  const captureContext = cardContext && Number.isFinite(cardContext.start) && Number.isFinite(cardContext.end)
+    ? cardContext
+    : {
+      start: NaN,
+      end: NaN,
+      text: overlayState.captionSignature || ""
+    };
+
+  if (!Number.isFinite(captureContext.start) || !Number.isFinite(captureContext.end)) {
+    throw new Error("The extension could not determine the sentence timing for this word.");
+  }
+
+  const captureStart = Math.max(0, captureContext.start - SENTENCE_CAPTURE_PADDING_S);
+  const captureEnd = Math.max(captureStart + 0.35, captureContext.end + SENTENCE_CAPTURE_PADDING_S);
+  if (captureEnd - captureStart > SENTENCE_CAPTURE_MAX_DURATION_S) {
+    throw new Error("The sentence clip is too long for the current v1 capture flow.");
+  }
+
+  refreshPlaybackTarget(true);
+  const video = overlayState.video;
+  if (!(video instanceof HTMLVideoElement) || !video.isConnected) {
+    throw new Error("Chinese video capture v1 only works on pages with a directly accessible HTML5 video element.");
+  }
+
+  const captureStream = typeof video.captureStream === "function"
+    ? video.captureStream.bind(video)
+    : typeof video.mozCaptureStream === "function"
+      ? video.mozCaptureStream.bind(video)
+      : null;
+  if (!captureStream) {
+    throw new Error("This player does not expose stream capture to the extension.");
+  }
+  if (typeof MediaRecorder === "undefined") {
+    throw new Error("This browser does not support MediaRecorder for sentence capture.");
+  }
+
+  await waitForVideoReady(video);
+
+  const recorderConfig = getPreferredRecorderConfig();
+  const originalPlayback = {
+    currentTime: Number(video.currentTime) || 0,
+    paused: !!video.paused,
+    playbackRate: Number(video.playbackRate) || 1
+  };
+
+  let stream = null;
+  let recorder = null;
+  const chunks = [];
+
+  try {
+    try {
+      video.pause();
+    } catch (error) {
+      // ignore
+    }
+    video.playbackRate = 1;
+    await seekVideo(video, captureStart);
+
+    stream = captureStream();
+    recorder = recorderConfig.mimeType
+      ? new MediaRecorder(stream, { mimeType: recorderConfig.mimeType })
+      : new MediaRecorder(stream);
+    const stopPromise = waitForRecorderStop(recorder);
+    recorder.addEventListener("dataavailable", (event) => {
+      if (event.data && event.data.size > 0) {
+        chunks.push(event.data);
+      }
+    });
+    recorder.start(200);
+
+    await playVideo(video);
+    await waitForVideoTime(video, captureEnd);
+
+    if (recorder.state !== "inactive") {
+      recorder.stop();
+    }
+    await stopPromise;
+
+    const blob = new Blob(chunks, {
+      type: recorder.mimeType || recorderConfig.mimeType || "video/webm"
+    });
+    if (!blob.size) {
+      throw new Error("The captured sentence clip was empty.");
+    }
+
+    return {
+      blob,
+      mimeType: blob.type || recorder.mimeType || recorderConfig.mimeType || "video/webm",
+      fileName: buildSentenceClipFileName(captureContext, definition, recorderConfig.extension)
+    };
+  } finally {
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch (error) {
+        // ignore stop races
+      }
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+    }
+
+    try {
+      video.pause();
+    } catch (error) {
+      // ignore
+    }
+
+    try {
+      await seekVideo(video, originalPlayback.currentTime);
+    } catch (error) {
+      // ignore restore failures
+    }
+
+    try {
+      video.playbackRate = originalPlayback.playbackRate;
+    } catch (error) {
+      // ignore
+    }
+
+    if (!originalPlayback.paused) {
+      try {
+        await playVideo(video);
+      } catch (error) {
+        // ignore resume failures
+      }
+    }
+  }
+}
+
+function getPreferredRecorderConfig() {
+  const candidates = [
+    { mimeType: "video/webm;codecs=vp9,opus", extension: "webm" },
+    { mimeType: "video/webm;codecs=vp8,opus", extension: "webm" },
+    { mimeType: "video/webm", extension: "webm" },
+    { mimeType: "video/mp4", extension: "mp4" }
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate.mimeType || !MediaRecorder.isTypeSupported || MediaRecorder.isTypeSupported(candidate.mimeType)) {
+      return candidate;
+    }
+  }
+
+  return { mimeType: "", extension: "webm" };
+}
+
+async function waitForVideoReady(video) {
+  if ((video.readyState || 0) >= 2) {
+    return;
+  }
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutId = window.setTimeout(() => finish(reject, new Error("Timed out while waiting for the player to buffer.")), 8000);
+
+    const cleanup = () => {
+      window.clearTimeout(timeoutId);
+      video.removeEventListener("loadeddata", onReady);
+      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("error", onError);
+    };
+
+    const finish = (callback, value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      callback(value);
+    };
+
+    const onReady = () => finish(resolve);
+    const onError = () => finish(reject, new Error("The player could not load enough data for capture."));
+
+    video.addEventListener("loadeddata", onReady);
+    video.addEventListener("canplay", onReady);
+    video.addEventListener("error", onError);
+  });
+}
+
+async function seekVideo(video, targetTime) {
+  const normalizedTarget = Math.max(0, Number(targetTime) || 0);
+  if (Math.abs((Number(video.currentTime) || 0) - normalizedTarget) <= 0.05) {
+    return;
+  }
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutId = window.setTimeout(() => finish(reject, new Error("Timed out while seeking the player.")), 8000);
+
+    const cleanup = () => {
+      window.clearTimeout(timeoutId);
+      video.removeEventListener("seeked", onSeeked);
+      video.removeEventListener("error", onError);
+    };
+
+    const finish = (callback, value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      callback(value);
+    };
+
+    const onSeeked = () => {
+      if (Math.abs((Number(video.currentTime) || 0) - normalizedTarget) <= 0.2) {
+        finish(resolve);
+      }
+    };
+    const onError = () => finish(reject, new Error("The player rejected the sentence rewind request."));
+
+    video.addEventListener("seeked", onSeeked);
+    video.addEventListener("error", onError);
+
+    try {
+      video.currentTime = normalizedTarget;
+    } catch (error) {
+      finish(reject, new Error("The player does not allow the extension to seek for clip capture."));
+      return;
+    }
+
+    onSeeked();
+  });
+}
+
+async function playVideo(video) {
+  try {
+    await video.play();
+  } catch (error) {
+    throw new Error("The player blocked programmatic playback during sentence capture.");
+  }
+}
+
+async function waitForVideoTime(video, targetTime) {
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutMs = Math.max(10000, Math.ceil((targetTime - (Number(video.currentTime) || 0) + 2) * 1000));
+    const timeoutId = window.setTimeout(() => finish(reject, new Error("Timed out while recording the sentence clip.")), timeoutMs);
+    const intervalId = window.setInterval(check, 40);
+
+    function cleanup() {
+      window.clearTimeout(timeoutId);
+      window.clearInterval(intervalId);
+      video.removeEventListener("ended", onEnded);
+      video.removeEventListener("error", onError);
+    }
+
+    function finish(callback, value) {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      callback(value);
+    }
+
+    function onEnded() {
+      finish(reject, new Error("Playback ended before the sentence clip finished recording."));
+    }
+
+    function onError() {
+      finish(reject, new Error("The player reported an error during sentence capture."));
+    }
+
+    function check() {
+      if ((Number(video.currentTime) || 0) >= targetTime - 0.05) {
+        finish(resolve);
+      }
+    }
+
+    video.addEventListener("ended", onEnded);
+    video.addEventListener("error", onError);
+    check();
+  });
+}
+
+function waitForRecorderStop(recorder) {
+  return new Promise((resolve, reject) => {
+    const onStop = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error("MediaRecorder failed while capturing the sentence clip."));
+    };
+    const cleanup = () => {
+      recorder.removeEventListener("stop", onStop);
+      recorder.removeEventListener("error", onError);
+    };
+
+    recorder.addEventListener("stop", onStop);
+    recorder.addEventListener("error", onError);
+  });
+}
+
+function buildSentenceClipFileName(cardContext, definition, extension) {
+  const parts = [
+    sanitizeClipFilePart(overlayState.meta?.entryName || "jimaku"),
+    overlayState.meta?.episode ? `ep${String(overlayState.meta.episode).replace(/[^0-9a-z]+/gi, "")}` : "",
+    sanitizeClipFilePart(definition?.title || "clip"),
+    `${Math.round(Math.max(0, Number(cardContext?.start) || 0) * 1000)}-${Math.round(Math.max(0, Number(cardContext?.end) || 0) * 1000)}`
+  ].filter(Boolean);
+
+  return `${parts.join("-")}.${extension || "webm"}`;
+}
+
+function sanitizeClipFilePart(value) {
+  const normalized = String(value || "")
+    .normalize("NFKD")
+    .replace(/[^\x00-\x7F]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+  return normalized || "clip";
 }
 
 function positionDefinitionCard(anchorEl) {
@@ -1622,17 +2104,18 @@ function positionDefinitionCard(anchorEl) {
   definitionCardEl.style.top = `${Math.round(top)}px`;
 }
 
-function renderBottomCaption(text) {
+function renderBottomCaption(text, cueIndex = -1) {
   const { captionEl } = overlayState;
   if (!captionEl) return;
 
   const nextText = String(text || "");
-  if (nextText === overlayState.captionSignature) {
+  if (nextText === overlayState.captionSignature && cueIndex === overlayState.captionCueIndex) {
     return;
   }
 
   overlayState.captionSignature = nextText;
-  renderInteractiveText(captionEl, nextText);
+  overlayState.captionCueIndex = cueIndex;
+  renderInteractiveText(captionEl, nextText, { cueIndex });
 }
 
 function findCueContext(cues, now) {
@@ -1731,7 +2214,7 @@ function renderSidebarState(now, activeIndex, focusIndex) {
 
     const textEl = document.createElement("div");
     textEl.className = "jimaku-overlay-cue-text";
-    renderInteractiveText(textEl, cue.text || " ");
+    renderInteractiveText(textEl, cue.text || " ", { cueIndex: index });
 
     cueEl.appendChild(timeEl);
     cueEl.appendChild(textEl);

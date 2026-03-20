@@ -116,6 +116,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+
+  if (message.type === "PREPARE_FLASHCARD_CARD") {
+    prepareFlashcardCard(message.payload || {})
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "ADD_FLASHCARD_CARD_WITH_MEDIA") {
+    addFlashcardCardWithMedia(message.payload || {})
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
 });
 
 function isInjectableUrl(url = "") {
@@ -405,6 +419,13 @@ function normalizeFlashcardModel(model) {
   const fields = Array.isArray(model.fields)
     ? model.fields.map((field) => String(field || "").trim()).filter(Boolean)
     : [];
+  const fieldContentTypes = model.field_content_types && typeof model.field_content_types === "object"
+    ? Object.fromEntries(
+      Object.entries(model.field_content_types)
+        .map(([fieldName, contentType]) => [String(fieldName || "").trim(), String(contentType || "").trim().toLowerCase()])
+        .filter(([fieldName]) => fieldName)
+    )
+    : {};
 
   if (!id || !fields.length) {
     return null;
@@ -414,7 +435,8 @@ function normalizeFlashcardModel(model) {
     id,
     name,
     isCloze: !!model.is_cloze,
-    fields
+    fields,
+    fieldContentTypes
   };
 }
 
@@ -523,6 +545,30 @@ async function saveFlashcardSelectedDeck({ deckId }) {
 }
 
 async function addFlashcardCard({ definition, contextText, sourceMeta }) {
+  const draft = await prepareFlashcardCard({ definition, contextText, sourceMeta });
+
+  const payload = await fetchFlashcardJson(`/api/decks/${encodeURIComponent(draft.selectedDeck.id)}/cards`, {
+    method: "POST",
+    body: {
+      user_id: draft.user.id,
+      model_id: draft.model.id,
+      fields: draft.fields
+    }
+  });
+
+  if (!payload.ok) {
+    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
+  }
+
+  return {
+    selectedDeck: draft.selectedDeck,
+    model: draft.model,
+    cards: Array.isArray(payload.data?.cards) ? payload.data.cards : [],
+    note: payload.data?.note || null
+  };
+}
+
+async function prepareFlashcardCard({ definition, contextText, sourceMeta }) {
   const user = await getFlashcardAuthUser();
   if (!user?.id) {
     throw new Error("Sign in to add cards.");
@@ -545,22 +591,53 @@ async function addFlashcardCard({ definition, contextText, sourceMeta }) {
     sourceMeta
   });
 
-  const payload = await fetchFlashcardJson(`/api/decks/${encodeURIComponent(selectedDeck.id)}/cards`, {
-    method: "POST",
-    body: {
-      user_id: user.id,
-      model_id: model.id,
-      fields
+  return {
+    user,
+    selectedDeck,
+    model,
+    fields,
+    upload: {
+      videoFieldName: getFlashcardVideoFieldName(model)
     }
-  });
+  };
+}
 
+async function addFlashcardCardWithMedia({ definition, contextText, sourceMeta, media }) {
+  const draft = await prepareFlashcardCard({ definition, contextText, sourceMeta });
+  const videoFieldName = String(draft.upload?.videoFieldName || "").trim();
+  if (!videoFieldName) {
+    throw new Error("The selected deck's Chinese model does not expose a video field.");
+  }
+
+  const blob = decodeBinaryPayloadToBlob(media?.bytes, media?.mimeType);
+  const fileName = String(media?.fileName || "").trim();
+  if (!blob || !fileName) {
+    throw new Error("The recorded sentence clip could not be prepared for upload.");
+  }
+
+  const fields = {
+    ...draft.fields,
+    [videoFieldName]: buildVideoFieldReference(fileName)
+  };
+
+  const formData = new FormData();
+  formData.append("user_id", String(draft.user.id));
+  formData.append("model_id", String(draft.model.id));
+  formData.append("fields", JSON.stringify(fields));
+  formData.append("tags", JSON.stringify([]));
+  formData.append("media", blob, fileName);
+
+  const payload = await fetchFlashcardFormData(
+    `/api/decks/${encodeURIComponent(draft.selectedDeck.id)}/cards`,
+    formData
+  );
   if (!payload.ok) {
     throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
   }
 
   return {
-    selectedDeck,
-    model,
+    selectedDeck: draft.selectedDeck,
+    model: draft.model,
     cards: Array.isArray(payload.data?.cards) ? payload.data.cards : [],
     note: payload.data?.note || null
   };
@@ -638,7 +715,7 @@ async function buildFlashcardFields({ model, definition, contextText, sourceMeta
     return fields;
   }
 
-  if (chineseCardContent && applyNamedChineseMiningFields(fields, model.fields, chineseCardContent)) {
+  if (chineseCardContent && applyNamedChineseMiningFields(fields, model.fields, chineseCardContent, sourceMeta)) {
     return fields;
   }
 
@@ -736,8 +813,9 @@ function hasNamedChineseMiningFields(fieldNames) {
   return normalizedFields.has("chinese") && normalizedFields.has("chinese sentence");
 }
 
-function applyNamedChineseMiningFields(fields, fieldNames, chineseCardContent) {
+function applyNamedChineseMiningFields(fields, fieldNames, chineseCardContent, sourceMeta) {
   let populatedAnyField = false;
+  const sourceNotes = buildFlashcardNotes(sourceMeta);
 
   for (const fieldName of fieldNames) {
     const normalizedField = normalizeFlashcardFieldKey(fieldName);
@@ -768,6 +846,16 @@ function applyNamedChineseMiningFields(fields, fieldNames, chineseCardContent) {
     }
     if (normalizedField === "english sentence") {
       fields[fieldName] = chineseCardContent.englishSentence;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "video") {
+      fields[fieldName] = "";
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "source") {
+      fields[fieldName] = sourceNotes;
       populatedAnyField = true;
     }
   }
@@ -956,6 +1044,81 @@ function pickFieldName(fieldNames, preferredNames) {
   return fieldNames.find((fieldName) => lowered.includes(fieldName.toLowerCase())) || "";
 }
 
+function getFlashcardVideoFieldName(model) {
+  if (!model || model.isCloze) {
+    return "";
+  }
+
+  const contentTypeMatch = model.fields.find(
+    (fieldName) => model.fieldContentTypes?.[fieldName] === "video"
+  );
+  if (contentTypeMatch) {
+    return contentTypeMatch;
+  }
+
+  return pickFieldName(model.fields, ["video", "Video", "Clip", "Sentence Video"]);
+}
+
+function buildVideoFieldReference(fileName) {
+  const safeName = String(fileName || "").replace(/"/g, "&quot;");
+  return `<video controls src="${safeName}"></video>`;
+}
+
+function decodeBinaryPayloadToBlob(bytes, fallbackMimeType = "") {
+  if (bytes instanceof ArrayBuffer) {
+    return new Blob([bytes], { type: String(fallbackMimeType || "application/octet-stream").trim() });
+  }
+
+  if (!Array.isArray(bytes) && !(bytes instanceof Uint8Array)) {
+    return null;
+  }
+  try {
+    const normalizedBytes = bytes instanceof Uint8Array
+      ? bytes
+      : Uint8Array.from(bytes.map((value) => Number(value) & 0xff));
+    return new Blob([normalizedBytes], {
+      type: String(fallbackMimeType || "application/octet-stream").trim()
+    });
+  } catch (error) {
+    return null;
+  }
+}
+
+function decodeDataUrlToBlob(dataUrl, fallbackMimeType = "") {
+  const normalizedDataUrl = String(dataUrl || "");
+  if (!normalizedDataUrl.startsWith("data:")) {
+    return null;
+  }
+
+  const commaIndex = normalizedDataUrl.indexOf(",");
+  if (commaIndex < 0) {
+    return null;
+  }
+
+  const header = normalizedDataUrl.slice(5, commaIndex);
+  const base64 = normalizedDataUrl.slice(commaIndex + 1);
+  if (!/;base64(?:;|$)/i.test(header)) {
+    return null;
+  }
+
+  const mimeType = String(
+    header
+      .replace(/;base64(?:;|$)/i, "")
+      .replace(/;$/, "")
+      .trim() || fallbackMimeType || "application/octet-stream"
+  ).trim();
+  try {
+    const binary = atob(base64);
+    const normalizedBytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      normalizedBytes[index] = binary.charCodeAt(index);
+    }
+    return new Blob([normalizedBytes], { type: mimeType });
+  } catch (error) {
+    return null;
+  }
+}
+
 function escapeFlashcardHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
@@ -1006,6 +1169,32 @@ async function postFlashcardAuth(path, body) {
     status: response.status,
     ok: response.ok && !!data?.ok,
     user: data?.user || null,
+    error: data?.error || "",
+    message: data?.message || ""
+  };
+}
+
+async function fetchFlashcardFormData(path, formData) {
+  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json"
+    },
+    body: formData
+  });
+
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = {};
+  }
+
+  return {
+    response,
+    data,
+    status: response.status,
+    ok: response.ok && !!data?.ok,
     error: data?.error || "",
     message: data?.message || ""
   };
