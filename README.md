@@ -1,4 +1,4 @@
-# Jimaku Stream Overlay
+# Cognito Mining Chrome Extension
 
 A Chrome Manifest V3 extension that:
 
@@ -80,17 +80,7 @@ You can also override the URL directly:
 
 ```sh
 FLASHCARD_APP_ENV=local FLASHCARD_APP_URL=http://localhost:3000 ./scripts/render-env-config.sh
-```
-
-Auth0 overrides:
-
-```sh
-FLASHCARD_AUTH0_DOMAIN=dev-qfub7jmadyctnphv.us.auth0.com \
-FLASHCARD_AUTH0_CLIENT_ID=hgcmHd9kMaJlgOIK9pHGFqsmtdvts86v \
-FLASHCARD_AUTH0_AUDIENCE=https://cognito-api \
-FLASHCARD_AUTH0_USE_REFRESH_TOKENS=false \
-./scripts/render-env-config.sh
-```
+``
 
 The extension uses Chrome's redirect URL for Auth0 callbacks. After loading the unpacked extension, add the URL returned by `chrome.identity.getRedirectURL("auth0")` for that installed extension ID to the Auth0 application's allowed callback URLs and logout URLs.
 
