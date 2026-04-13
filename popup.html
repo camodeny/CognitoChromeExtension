@@ -2,233 +2,436 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Jimaku Stream Overlay</title>
+    <title>Cognito Miner</title>
     <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
       body {
-        font-family: Arial, sans-serif;
-        width: 340px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        width: 360px;
         margin: 0;
-        padding: 12px;
-        color: #111827;
-        background: #f9fafb;
+        padding: 0;
+        color: #e4e7f0;
+        background: #111318;
+        font-size: 13px;
+        line-height: 1.5;
       }
-      h1 {
-        font-size: 16px;
-        margin: 0;
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 16px 10px;
       }
-      .subheading {
-        margin: 6px 0 12px;
-        font-size: 12px;
-        line-height: 1.45;
-        color: #4b5563;
-      }
-      .mode-card {
-        margin-bottom: 12px;
-        padding: 10px 12px;
-        border-radius: 12px;
-        background: linear-gradient(135deg, #fff7ed, #ffedd5);
-        color: #9a3412;
-        font-size: 12px;
-        line-height: 1.45;
-      }
-      .row { margin-bottom: 10px; }
-      .section {
-        margin-bottom: 12px;
-        padding: 12px;
-        border: 1px solid #e5e7eb;
-        border-radius: 12px;
-        background: white;
-      }
-      .section-title {
-        margin: 0 0 4px;
-        font-size: 12px;
+
+      .header-title {
+        font-size: 15px;
         font-weight: 700;
-        color: #111827;
+        letter-spacing: -0.02em;
+        margin: 0;
+      }
+
+      .mode-badge {
+        font-size: 10px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        padding: 3px 8px;
+        border-radius: 4px;
+        background: #1c1f2a;
+        color: #7a7f96;
+        border: 1px solid #2e3142;
+        transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+      }
+
+      .mode-badge.youtube {
+        background: rgba(229, 57, 53, 0.1);
+        color: #ef5350;
+        border-color: rgba(229, 57, 53, 0.2);
+      }
+
+      .mode-notice {
+        margin: 0 16px 12px;
+        padding: 10px 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #8b9cc7;
+        background: #1c1f2a;
+        border-radius: 8px;
+        border-left: 3px solid #7c8bfd;
+      }
+
+      .youtube-track {
+        padding: 12px 14px;
+        margin: 0 12px 8px;
+        border-radius: 10px;
+        background: #1c1f2a;
+        border: 1px solid #2e3142;
+      }
+
+      .section {
+        margin: 0 12px 8px;
+        border-radius: 10px;
+        background: #1c1f2a;
+        border: 1px solid #2e3142;
+      }
+
+      .section-header {
+        padding: 10px 14px 0;
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: #5a5f74;
+      }
+
+      .section-body {
+        padding: 10px 14px 12px;
+      }
+
+      .desc {
+        margin: 0 0 10px;
+        font-size: 12px;
+        color: #7a7f96;
+        line-height: 1.5;
+      }
+
+      .auth-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 10px;
+      }
+
+      .auth-avatar {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        background: #7c8bfd;
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        font-weight: 700;
+        flex-shrink: 0;
+      }
+
+      .auth-detail {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .auth-label {
+        display: block;
+        font-size: 10px;
+        color: #5a5f74;
+        margin-bottom: 1px;
+      }
+
+      .auth-email {
+        display: block;
+        font-size: 13px;
+        color: #e4e7f0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .deck-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .deck-row select {
+        flex: 1;
+      }
+
+      .icon-btn {
+        padding: 7px 10px !important;
+        font-size: 14px !important;
+        min-width: 34px;
+        line-height: 1 !important;
+      }
+
+      .deck-meta {
+        margin: 6px 0 0;
+        font-size: 11px;
+        color: #7a7f96;
+        line-height: 1.4;
+      }
+
+      .auth-actions {
+        display: flex;
+        gap: 4px;
+        margin-top: 8px;
+      }
+
+      .fields-section {
+        padding: 12px 14px;
+        margin: 0 12px 8px;
+        border-radius: 10px;
+        background: #1c1f2a;
+        border: 1px solid #2e3142;
+      }
+
+      .field {
+        margin-bottom: 10px;
+      }
+
+      .field:last-child {
+        margin-bottom: 0;
+      }
+
+      .field-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        margin-bottom: 0;
+      }
+
+      .field-row .field {
+        margin-bottom: 0;
+      }
+
+      label {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+        color: #7a7f96;
+        margin-bottom: 4px;
         text-transform: uppercase;
         letter-spacing: 0.04em;
       }
-      .section-copy {
-        margin: 0 0 10px;
-        font-size: 12px;
-        line-height: 1.45;
-        color: #4b5563;
-      }
-      .auth-user {
-        margin: 0 0 10px;
-        font-size: 13px;
-        color: #111827;
-      }
-      .inline-action-row {
-        display: flex;
-        gap: 8px;
-        align-items: end;
-      }
-      .inline-action-row .row {
-        flex: 1;
-        margin-bottom: 0;
-      }
-      .deck-meta {
-        margin: 8px 0 0;
-        font-size: 11px;
-        color: #6b7280;
-        line-height: 1.4;
-      }
-      .auth-user strong {
-        display: block;
-        margin-bottom: 2px;
-      }
-      label {
-        display: block;
-        font-size: 12px;
-        font-weight: 600;
-        margin-bottom: 4px;
-      }
+
       input,
       select {
-        box-sizing: border-box;
         width: 100%;
-        padding: 8px;
-        border: 1px solid #d1d5db;
-        border-radius: 8px;
-        background: white;
+        padding: 8px 10px;
+        border: 1px solid #2e3142;
+        border-radius: 6px;
+        background: #15171f;
+        color: #e4e7f0;
+        font-size: 13px;
+        font-family: inherit;
+        outline: none;
+        transition: border-color 120ms ease, box-shadow 120ms ease;
       }
-      .grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 8px;
+
+      input::placeholder {
+        color: #4a4e62;
       }
+
+      input:focus,
+      select:focus {
+        border-color: #7c8bfd;
+        box-shadow: 0 0 0 2px rgba(124, 139, 253, 0.15);
+      }
+
+      select {
+        cursor: pointer;
+      }
+
       button {
         border: 0;
-        border-radius: 10px;
-        padding: 10px 12px;
+        border-radius: 7px;
+        padding: 8px 12px;
         cursor: pointer;
-        background: #111827;
-        color: white;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 600;
+        transition: background 120ms ease, opacity 120ms ease, transform 60ms ease;
       }
-      button.secondary {
-        background: #e5e7eb;
-        color: #111827;
+
+      button:active:not(:disabled) {
+        transform: scale(0.97);
       }
-      .buttons {
+
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .btn-primary {
+        background: #7c8bfd;
+        color: #fff;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: #6b7aef;
+      }
+
+      .btn-secondary {
+        background: transparent;
+        color: #a0a4b8;
+        border: 1px solid #2e3142;
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: #1c1f2a;
+        color: #e4e7f0;
+        border-color: #3d4157;
+      }
+
+      .btn-ghost {
+        background: transparent;
+        color: #7a7f96;
+        padding: 6px 8px;
+        font-size: 11px;
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        color: #e4e7f0;
+        background: rgba(255, 255, 255, 0.04);
+      }
+
+      .primary-actions {
         display: grid;
         grid-template-columns: 1fr 1fr;
         gap: 8px;
-        margin-top: 12px;
+        padding: 4px 12px 8px;
       }
-      .buttons-single {
+
+      .primary-actions.single {
         grid-template-columns: 1fr;
       }
+
+      .primary-actions button {
+        padding: 10px 12px;
+      }
+
+      .toolbar {
+        display: flex;
+        gap: 6px;
+        padding: 0 12px 8px;
+      }
+
+      .toolbar button {
+        flex: 1;
+        padding: 7px 8px;
+        font-size: 11px;
+        border-radius: 6px;
+      }
+
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 16px 12px;
+        font-size: 11px;
+        color: #7a7f96;
+        min-height: 16px;
+        transition: color 150ms ease;
+      }
+
+      .status::before {
+        content: "";
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: currentColor;
+        flex-shrink: 0;
+        opacity: 0.7;
+      }
+
+      .status.error {
+        color: #e05c6c;
+      }
+
+      .status.success {
+        color: #5cb88a;
+      }
+
       .hidden {
         display: none !important;
-      }
-      #status {
-        margin-top: 10px;
-        font-size: 12px;
-        min-height: 18px;
-        color: #374151;
-      }
-      .hint {
-        font-size: 11px;
-        color: #6b7280;
-        line-height: 1.4;
       }
     </style>
   </head>
   <body>
-    <h1 id="popupTitle">Jimaku Stream Overlay</h1>
-    <p id="popupSubheading" class="subheading">
-      Load Jimaku subtitles on streaming sites, or use the page's own captions on YouTube.
-    </p>
+    <header class="header">
+      <h1 class="header-title" id="popupTitle">Cognito Miner</h1>
+      <span id="modeBadge" class="mode-badge">Jimaku</span>
+    </header>
 
-    <div id="youtubeModeCard" class="mode-card hidden">
-      This page is a YouTube watch page. Load subtitles will use the video's caption track directly instead of Jimaku.
+    <div id="youtubeModeCard" class="mode-notice hidden">
+      YouTube mode is active. Loading subtitles will use the video's own captions instead of Jimaku.
     </div>
 
-    <div id="youtubeTrackRow" class="row hidden">
-      <label for="youtubeTrackSelect">Subtitle track</label>
+    <div id="youtubeTrackRow" class="youtube-track hidden">
+      <label for="youtubeTrackSelect">Caption track</label>
       <select id="youtubeTrackSelect">
         <option value="">Loading caption tracks...</option>
       </select>
     </div>
 
     <section class="section">
-      <p class="section-title">Flashcard Account</p>
-      <p class="section-copy">
-        Sign in with the same Auth0 account you use for Cognito Lingua so the extension can load your decks and add cards.
-      </p>
-
-      <div id="authLoggedOut">
-        <p class="section-copy">
-          The extension opens Auth0 in a browser sign-in flow, then reuses that bearer token for Cognito API calls.
-        </p>
-
-        <div class="buttons">
-          <button id="loginBtn">Sign in with Auth0</button>
-          <button id="openFlashcardAppLoggedOutBtn" class="secondary">Open app</button>
+      <div class="section-header">Account</div>
+      <div class="section-body">
+        <div id="authLoggedOut">
+          <p class="desc">Sign in with Auth0 to sync flashcard decks from Cognito Lingua.</p>
+          <button id="loginBtn" class="btn-secondary" style="width: 100%">Sign in</button>
         </div>
-      </div>
-
-      <div id="authLoggedIn" class="hidden">
-        <p id="authUser" class="auth-user"></p>
-        <div class="inline-action-row">
-          <div class="row">
-            <label for="flashcardDeckSelect">Selected deck</label>
+        <div id="authLoggedIn" class="hidden">
+          <div class="auth-row">
+            <div class="auth-avatar" id="authAvatar">?</div>
+            <div class="auth-detail">
+              <span class="auth-label">Signed in</span>
+              <span class="auth-email" id="authUser"></span>
+            </div>
+          </div>
+          <div class="deck-row">
             <select id="flashcardDeckSelect" disabled>
               <option value="">Loading decks...</option>
             </select>
+            <button id="refreshFlashcardDecksBtn" class="btn-secondary icon-btn" type="button">&#8635;</button>
           </div>
-          <button id="refreshFlashcardDecksBtn" class="secondary" type="button">Refresh</button>
-        </div>
-        <p id="flashcardDeckMeta" class="deck-meta"></p>
-        <div class="buttons">
-          <button id="openFlashcardAppBtn" class="secondary">Open app</button>
-          <button id="logoutBtn" class="secondary">Sign out</button>
+          <p id="flashcardDeckMeta" class="deck-meta"></p>
+          <div class="auth-actions">
+            <button id="openFlashcardAppBtn" class="btn-ghost">Open app</button>
+            <button id="logoutBtn" class="btn-ghost">Sign out</button>
+          </div>
         </div>
       </div>
     </section>
 
-    <div id="jimakuFields">
-      <div class="row">
-        <label for="apiKey">Jimaku API key</label>
-        <input id="apiKey" type="password" placeholder="Paste your Jimaku API key" />
+    <div id="jimakuFields" class="fields-section">
+      <div class="field">
+        <label for="apiKey">API key</label>
+        <input id="apiKey" type="password" placeholder="Jimaku API key" />
       </div>
-
-      <div class="row">
+      <div class="field">
         <label for="title">Anime title</label>
-        <input id="title" type="text" placeholder="Detected from page title when possible" />
+        <input id="title" type="text" placeholder="Auto-detected from page" />
       </div>
-
-      <div class="grid row">
-        <div>
+      <div class="field-row">
+        <div class="field">
           <label for="episode">Episode</label>
           <input id="episode" type="number" min="1" step="1" placeholder="1" />
         </div>
-        <div>
-          <label for="anilistId">AniList ID (optional)</label>
-          <input id="anilistId" type="number" min="1" step="1" placeholder="164212" />
+        <div class="field">
+          <label for="anilistId">AniList ID</label>
+          <input id="anilistId" type="number" min="1" step="1" placeholder="Optional" />
         </div>
       </div>
     </div>
 
-    <div id="sourceButtons" class="buttons">
-      <button id="detectBtn" class="secondary">Auto detect</button>
-      <button id="loadBtn">Load subtitles</button>
+    <div id="sourceButtons" class="primary-actions">
+      <button id="detectBtn" class="btn-secondary">Auto detect</button>
+      <button id="loadBtn" class="btn-primary">Load subtitles</button>
     </div>
 
-    <div class="buttons">
-      <button id="sidebarBtn" class="secondary">Show sidebar</button>
-      <button id="toggleBtn" class="secondary">Toggle overlay</button>
+    <div class="toolbar">
+      <button id="sidebarBtn" class="btn-secondary">Sidebar</button>
+      <button id="toggleBtn" class="btn-secondary">Overlay</button>
+      <button id="clearBtn" class="btn-secondary">Clear</button>
     </div>
 
-    <div class="buttons buttons-single">
-      <button id="clearBtn" class="secondary">Clear</button>
-    </div>
-
-    <div id="status"></div>
-    <p id="popupHint" class="hint">
-      On YouTube watch pages, the popup uses the video's own captions. On other pages, it uses Jimaku. ASS/SSA styling is still simplified to plain timed text.
-    </p>
+    <div id="status" class="status"></div>
 
     <script src="env-config.js"></script>
     <script src="popup.js"></script>

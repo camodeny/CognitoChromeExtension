@@ -15,9 +15,9 @@ const flashcardDeckMetaEl = $("flashcardDeckMeta");
 const loginBtn = $("loginBtn");
 const logoutBtn = $("logoutBtn");
 const openFlashcardAppBtn = $("openFlashcardAppBtn");
-const openFlashcardAppLoggedOutBtn = $("openFlashcardAppLoggedOutBtn");
 const popupTitleEl = $("popupTitle");
-const popupSubheadingEl = $("popupSubheading");
+const modeBadgeEl = $("modeBadge");
+const authAvatarEl = $("authAvatar");
 const youtubeModeCardEl = $("youtubeModeCard");
 const youtubeTrackRowEl = $("youtubeTrackRow");
 const youtubeTrackSelectEl = $("youtubeTrackSelect");
@@ -25,7 +25,6 @@ const jimakuFieldsEl = $("jimakuFields");
 const sourceButtonsEl = $("sourceButtons");
 const detectBtn = $("detectBtn");
 const loadBtn = $("loadBtn");
-const popupHintEl = $("popupHint");
 const statusEl = $("status");
 const sidebarBtn = $("sidebarBtn");
 const toggleBtn = $("toggleBtn");
@@ -46,7 +45,7 @@ function getFlashcardAppUrl() {
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
-  statusEl.style.color = isError ? "#b91c1c" : "#374151";
+  statusEl.className = "status" + (isError ? " error" : "");
 }
 
 function renderFlashcardAuthState() {
@@ -55,7 +54,8 @@ function renderFlashcardAuthState() {
   authLoggedInEl.classList.toggle("hidden", !isSignedIn);
 
   if (isSignedIn) {
-    authUserEl.innerHTML = `<strong>Signed in</strong>${escapeHtml(flashcardUser.email)}`;
+    authUserEl.textContent = flashcardUser.email || "";
+    authAvatarEl.textContent = getInitials(flashcardUser.email);
   } else {
     authUserEl.textContent = "";
   }
@@ -71,10 +71,7 @@ function setFlashcardAuthBusy(isBusy) {
   loginBtn.disabled = isBusy;
   logoutBtn.disabled = isBusy;
   openFlashcardAppBtn.disabled = isBusy;
-  if (openFlashcardAppLoggedOutBtn) {
-    openFlashcardAppLoggedOutBtn.disabled = isBusy;
-  }
-  loginBtn.textContent = isBusy ? "Opening Auth0..." : "Sign in with Auth0";
+  loginBtn.textContent = isBusy ? "Opening Auth0..." : "Sign in";
 }
 
 function renderFlashcardDeckState() {
@@ -146,6 +143,11 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function getInitials(email) {
+  if (!email) return "?";
+  return email.slice(0, 2).toUpperCase();
+}
+
 function setSidebarButtonLabel(isOpen) {
   sidebarBtn.textContent = isOpen ? "Hide sidebar" : "Show sidebar";
 }
@@ -184,19 +186,14 @@ function applyPageMode(tab) {
   pageMode = isYouTubeMode ? "youtube" : "default";
 
   document.body.dataset.pageMode = pageMode;
-  popupTitleEl.textContent = isYouTubeMode ? "YouTube Caption Overlay" : "Jimaku Stream Overlay";
-  popupSubheadingEl.textContent = isYouTubeMode
-    ? "Use the current video's own captions for the overlay."
-    : "Search Jimaku subtitles and overlay them on the active player.";
+  modeBadgeEl.textContent = isYouTubeMode ? "YouTube" : "Jimaku";
+  modeBadgeEl.className = isYouTubeMode ? "mode-badge youtube" : "mode-badge";
   youtubeModeCardEl.classList.toggle("hidden", !isYouTubeMode);
   youtubeTrackRowEl.classList.toggle("hidden", !isYouTubeMode);
   jimakuFieldsEl.classList.toggle("hidden", isYouTubeMode);
   detectBtn.classList.toggle("hidden", isYouTubeMode);
-  sourceButtonsEl.classList.toggle("buttons-single", isYouTubeMode);
+  sourceButtonsEl.classList.toggle("single", isYouTubeMode);
   loadBtn.textContent = isYouTubeMode ? "Load YouTube subtitles" : "Load subtitles";
-  popupHintEl.textContent = isYouTubeMode
-    ? "YouTube mode lets you choose from the video's available caption tracks before loading."
-    : "On non-YouTube pages, load subtitles from Jimaku. ASS/SSA styling is still simplified to plain timed text.";
 }
 
 function setYouTubeTrackOptions(tracks = []) {
@@ -605,9 +602,6 @@ $("clearBtn").addEventListener("click", clearOverlay);
 loginBtn.addEventListener("click", loginToFlashcardApp);
 logoutBtn.addEventListener("click", logoutFromFlashcardApp);
 openFlashcardAppBtn.addEventListener("click", openFlashcardApp);
-if (openFlashcardAppLoggedOutBtn) {
-  openFlashcardAppLoggedOutBtn.addEventListener("click", openFlashcardApp);
-}
 refreshFlashcardDecksBtn.addEventListener("click", () => {
   refreshFlashcardDecks({ showStatus: true });
 });
