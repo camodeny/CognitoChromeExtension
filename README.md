@@ -85,3 +85,17 @@ FLASHCARD_APP_ENV=local FLASHCARD_APP_URL=http://localhost:3000 ./scripts/render
 The extension uses Chrome's redirect URL for Auth0 callbacks. After loading the unpacked extension, add the URL returned by `chrome.identity.getRedirectURL("auth0")` for that installed extension ID to the Auth0 application's allowed callback URLs and logout URLs.
 
 After regenerating `env-config.js`, reload the unpacked extension in Chrome.
+
+## GitHub releases
+
+This repo includes a manual GitHub Actions workflow at `.github/workflows/release.yml` that packages the extension and publishes a GitHub Release.
+
+To use it:
+
+1. Update `manifest.json` with the version you want to ship.
+2. Commit and push that version bump to GitHub.
+3. In GitHub, open **Actions** -> **Release Extension** -> **Run workflow**.
+4. Pick the branch or commit you want to release from.
+5. Optionally enter a version. If you leave it blank, the workflow uses `manifest.json`'s version. If you enter one, it must match `manifest.json`.
+
+The workflow creates or updates a release tagged `v<version>` and uploads a zip named `cognito-miner-v<version>.zip`.

@@ -1,0 +1,106 @@
+name: Release Extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release version. Defaults to manifest.json version.
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          manifest_version="$(python3 - <<'PY'
+          import json
+          with open("manifest.json", "r", encoding="utf-8") as f:
+              print(json.load(f)["version"])
+          PY
+          )"
+
+          input_version="${{ github.event.inputs.version }}"
+
+          if [ -n "$input_version" ]; then
+            normalized_version="${input_version#v}"
+            if [ "$normalized_version" != "$manifest_version" ]; then
+              echo "Requested version $normalized_version does not match manifest.json version $manifest_version" >&2
+              exit 1
+            fi
+          else
+            normalized_version="$manifest_version"
+          fi
+
+          tag="v$normalized_version"
+          asset_name="cognito-miner-$tag.zip"
+
+          {
+            echo "version=$normalized_version"
+            echo "tag=$tag"
+            echo "asset_name=$asset_name"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build release zip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          zip -r "dist/${{ steps.meta.outputs.asset_name }}" . \
+            -x ".git/*" \
+               ".github/*" \
+               "dist/*" \
+               "scripts/*" \
+               "README.md"
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ steps.meta.outputs.tag }}"
+          asset_path="dist/${{ steps.meta.outputs.asset_name }}"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset_path#${{ steps.meta.outputs.asset_name }}" --clobber
+          else
+            gh release create "$tag" \
+              "$asset_path#${{ steps.meta.outputs.asset_name }}" \
+              --target "${GITHUB_SHA}" \
+              --title "$tag" \
+              --notes "Packaged Chrome extension release for version ${{ steps.meta.outputs.version }}."
+          fi
+
+      - name: Summarize release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ steps.meta.outputs.tag }}"
+          url="$(gh release view "$tag" --json url --jq '.url')"
+
+          {
+            echo "## Release published"
+            echo
+            echo "- Tag: \`$tag\`"
+            echo "- Asset: \`${{ steps.meta.outputs.asset_name }}\`"
+            echo "- URL: $url"
+          } >> "$GITHUB_STEP_SUMMARY"
