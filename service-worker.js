@@ -10,10 +10,13 @@ const FLASHCARD_APP_BASE = getFlashcardAppBase();
 const TOP_FRAME_ID = 0;
 const AUTO_LOAD_SESSION_PREFIX = "autoLoadTab:";
 const AUTO_LOAD_RETRY_COOLDOWN_MS = 60000;
+const FLASHCARD_AUTH_SESSION_STORAGE_KEY = "flashcardAuthSession";
 const FLASHCARD_USER_STORAGE_KEY = "flashcardUser";
 const FLASHCARD_SELECTED_DECK_STORAGE_KEY = "flashcardSelectedDeck";
+const FLASHCARD_AUTH_EXPIRY_SKEW_MS = 60000;
 const definitionCache = new Map();
 const chineseSentenceCache = new Map();
+const koreanSentenceCache = new Map();
 
 importScripts("youtube.js");
 
@@ -76,21 +79,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "GET_FLASHCARD_AUTH_USER") {
-    getFlashcardAuthUser()
+    refreshFlashcardAuthUser()
       .then((user) => sendResponse({ ok: true, user }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 
-  if (message.type === "FLASHCARD_LOGIN_OR_REGISTER") {
-    loginOrRegisterFlashcardUser(message.payload || {})
+  if (message.type === "FLASHCARD_AUTH_LOGIN" || message.type === "FLASHCARD_LOGIN_OR_REGISTER") {
+    signInFlashcardUser()
       .then((user) => sendResponse({ ok: true, user }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 
   if (message.type === "FLASHCARD_LOGOUT") {
-    clearFlashcardAuthUser()
+    logoutFlashcardAuthUser()
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -342,10 +345,28 @@ async function getFlashcardAuthUser() {
   return normalizeFlashcardUser(stored?.[FLASHCARD_USER_STORAGE_KEY]);
 }
 
+async function getFlashcardAuthSession() {
+  const stored = await chrome.storage.local.get(FLASHCARD_AUTH_SESSION_STORAGE_KEY);
+  return normalizeFlashcardAuthSession(stored?.[FLASHCARD_AUTH_SESSION_STORAGE_KEY]);
+}
+
+async function saveFlashcardAuthSession(session) {
+  const normalizedSession = normalizeFlashcardAuthSession(session);
+  if (!normalizedSession?.accessToken) {
+    throw new Error("Auth0 sign-in succeeded but no access token was returned.");
+  }
+
+  await chrome.storage.local.set({
+    [FLASHCARD_AUTH_SESSION_STORAGE_KEY]: normalizedSession
+  });
+
+  return normalizedSession;
+}
+
 async function saveFlashcardAuthUser(user) {
   const normalizedUser = normalizeFlashcardUser(user);
   if (!normalizedUser) {
-    throw new Error("Login succeeded but no valid user was returned.");
+    throw new Error("Sign-in succeeded but no valid user was returned.");
   }
 
   await chrome.storage.local.set({
@@ -357,9 +378,68 @@ async function saveFlashcardAuthUser(user) {
 
 async function clearFlashcardAuthUser() {
   await chrome.storage.local.remove([
+    FLASHCARD_AUTH_SESSION_STORAGE_KEY,
     FLASHCARD_USER_STORAGE_KEY,
     FLASHCARD_SELECTED_DECK_STORAGE_KEY
   ]);
+}
+
+async function refreshFlashcardAuthUser() {
+  const config = getFlashcardAuthConfig();
+  if (!config.enabled) {
+    return getFlashcardAuthUser();
+  }
+
+  const accessToken = await ensureFlashcardAccessToken({ interactive: false });
+  if (!accessToken) {
+    await clearFlashcardAuthUser();
+    return null;
+  }
+
+  try {
+    return await fetchAuthenticatedFlashcardUser(accessToken);
+  } catch (error) {
+    await clearFlashcardAuthUser();
+    return null;
+  }
+}
+
+async function signInFlashcardUser() {
+  const config = getFlashcardAuthConfig();
+  if (!config.enabled) {
+    throw new Error("Auth0 is not configured for this extension.");
+  }
+
+  const accessToken = await ensureFlashcardAccessToken({ interactive: true });
+  if (!accessToken) {
+    throw new Error("Auth0 did not return an access token.");
+  }
+
+  return fetchAuthenticatedFlashcardUser(accessToken);
+}
+
+async function logoutFlashcardAuthUser() {
+  const config = getFlashcardAuthConfig();
+  const redirectUri = chrome.identity.getRedirectURL("auth0");
+
+  await clearFlashcardAuthUser();
+
+  if (!config.enabled) {
+    return;
+  }
+
+  const logoutUrl = new URL(`https://${config.domain}/v2/logout`);
+  logoutUrl.searchParams.set("client_id", config.clientId);
+  logoutUrl.searchParams.set("returnTo", redirectUri);
+
+  try {
+    await chrome.identity.launchWebAuthFlow({
+      url: logoutUrl.toString(),
+      interactive: false
+    });
+  } catch (error) {
+    // Clearing local auth state is enough even if the remote logout redirect is not configured.
+  }
 }
 
 function normalizeFlashcardUser(user) {
@@ -380,6 +460,32 @@ function normalizeFlashcardUser(user) {
     name: typeof user.name === "string" ? user.name : "",
     created_at: user.created_at || null,
     updated_at: user.updated_at || null
+  };
+}
+
+function normalizeFlashcardAuthSession(session) {
+  if (!session || typeof session !== "object") {
+    return null;
+  }
+
+  const accessToken = typeof session.accessToken === "string" ? session.accessToken.trim() : "";
+  const refreshToken = typeof session.refreshToken === "string" ? session.refreshToken.trim() : "";
+  const tokenType = typeof session.tokenType === "string" ? session.tokenType.trim() : "Bearer";
+  const scope = typeof session.scope === "string" ? session.scope.trim() : "";
+  const expiresAt = Number.isFinite(Number(session.expiresAt))
+    ? Number(session.expiresAt)
+    : 0;
+
+  if (!accessToken || !expiresAt) {
+    return null;
+  }
+
+  return {
+    accessToken,
+    refreshToken,
+    tokenType,
+    scope,
+    expiresAt
   };
 }
 
@@ -438,6 +544,202 @@ function normalizeFlashcardModel(model) {
     fields,
     fieldContentTypes
   };
+}
+
+function getFlashcardAuthConfig() {
+  const rawConfig = globalThis.__JIMAKU_OVERLAY_ENV__?.flashcardAuth;
+  const domain = typeof rawConfig?.domain === "string"
+    ? rawConfig.domain.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "")
+    : "";
+  const clientId = typeof rawConfig?.clientId === "string" ? rawConfig.clientId.trim() : "";
+  const audience = typeof rawConfig?.audience === "string" ? rawConfig.audience.trim() : "";
+  const useRefreshTokens = rawConfig?.useRefreshTokens === true
+    || String(rawConfig?.useRefreshTokens || "").trim().toLowerCase() === "true";
+  const scope = useRefreshTokens
+    ? "openid profile email offline_access"
+    : "openid profile email";
+
+  return {
+    enabled: !!(domain && clientId && audience),
+    domain,
+    clientId,
+    audience,
+    useRefreshTokens,
+    scope
+  };
+}
+
+async function ensureFlashcardAccessToken({ interactive = false, forceRefresh = false } = {}) {
+  const config = getFlashcardAuthConfig();
+  if (!config.enabled) {
+    return null;
+  }
+
+  const session = await getFlashcardAuthSession();
+  const now = Date.now();
+  if (
+    session?.accessToken
+    && !forceRefresh
+    && session.expiresAt - FLASHCARD_AUTH_EXPIRY_SKEW_MS > now
+  ) {
+    return session.accessToken;
+  }
+
+  if (!interactive) {
+    await clearFlashcardAuthUser();
+    return null;
+  }
+
+  const nextSession = await runInteractiveFlashcardAuthFlow();
+  return nextSession.accessToken;
+}
+
+async function runInteractiveFlashcardAuthFlow() {
+  const config = getFlashcardAuthConfig();
+  if (!config.enabled) {
+    throw new Error("Auth0 is not configured for this extension.");
+  }
+
+  const redirectUri = chrome.identity.getRedirectURL("auth0");
+  const state = createRandomToken();
+  const authorizeUrl = new URL(`https://${config.domain}/authorize`);
+  authorizeUrl.searchParams.set("response_type", "token");
+  authorizeUrl.searchParams.set("client_id", config.clientId);
+  authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+  authorizeUrl.searchParams.set("scope", config.scope);
+  authorizeUrl.searchParams.set("audience", config.audience);
+  authorizeUrl.searchParams.set("state", state);
+
+  let callbackUrl = "";
+  try {
+    callbackUrl = await chrome.identity.launchWebAuthFlow({
+      url: authorizeUrl.toString(),
+      interactive: true
+    });
+  } catch (error) {
+    throw new Error(formatFlashcardAuthLaunchError(error, authorizeUrl.toString()));
+  }
+
+  if (!callbackUrl) {
+    throw new Error("Auth0 sign-in did not complete.");
+  }
+
+  const callback = new URL(callbackUrl);
+  const hashParams = new URLSearchParams(callback.hash.replace(/^#/, ""));
+  const errorCode = callback.searchParams.get("error") || hashParams.get("error");
+  if (errorCode) {
+    throw new Error(
+      formatFlashcardAuthError(
+        errorCode,
+        callback.searchParams.get("error_description") || hashParams.get("error_description")
+      )
+    );
+  }
+
+  const returnedState = callback.searchParams.get("state") || hashParams.get("state");
+  if (returnedState !== state) {
+    throw new Error("Auth0 returned an invalid state value.");
+  }
+
+  const accessToken = hashParams.get("access_token");
+  if (!accessToken) {
+    throw new Error(
+      "Auth0 completed the redirect but did not return an access token. Check that the Auth0 application allows implicit access-token responses for this SPA client."
+    );
+  }
+
+  return saveFlashcardAuthSession({
+    accessToken,
+    refreshToken: "",
+    tokenType: hashParams.get("token_type") || "Bearer",
+    scope: hashParams.get("scope") || config.scope,
+    expiresAt: Date.now() + (Number(hashParams.get("expires_in")) || 0) * 1000
+  });
+}
+
+async function fetchAuthenticatedFlashcardUser(accessToken) {
+  const url = `${FLASHCARD_APP_BASE}/api/auth/me`;
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+  } catch (error) {
+    throw new Error(formatFlashcardNetworkError({
+      context: "Cognito auth verification",
+      url,
+      error,
+      hint: "Check that flashcardAppBase points to a reachable Cognito deployment and reload the extension after changing env-config.js."
+    }));
+  }
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.ok) {
+    throw new Error(
+      data?.message || data?.error || `Unable to load the authenticated user (${response.status})`
+    );
+  }
+
+  return saveFlashcardAuthUser(data.user);
+}
+
+function formatFlashcardAuthError(code, description) {
+  const normalizedCode = String(code || "").trim();
+  const normalizedDescription = String(description || "").trim();
+  const fallback = "Unable to complete the Auth0 sign-in flow.";
+  const lowerDescription = normalizedDescription.toLowerCase();
+
+  if (normalizedCode === "access_denied" && lowerDescription === "unauthorized") {
+    return "Auth0 rejected the code exchange. Add this extension's redirect URL to the Auth0 application's allowed callback and logout URLs.";
+  }
+
+  if (normalizedCode && normalizedDescription && !lowerDescription.includes(normalizedCode.toLowerCase())) {
+    return `${normalizedDescription} (${normalizedCode})`;
+  }
+
+  return normalizedDescription || normalizedCode || fallback;
+}
+
+function formatFlashcardAuthLaunchError(error, authorizeUrl) {
+  const message = String(error?.message || error || "").trim();
+  if (!message) {
+    return "Unable to open the Auth0 sign-in window.";
+  }
+  if (/The user did not approve access|User interaction required|canceled|cancelled/i.test(message)) {
+    return "Auth0 sign-in was canceled before completion.";
+  }
+  if (/Failed to fetch/i.test(message)) {
+    return `Unable to open Auth0 sign-in at ${authorizeUrl}. Check that the Auth0 domain is reachable and the browser allowed the redirect flow.`;
+  }
+  return `Auth0 sign-in failed before redirect completion: ${message}`;
+}
+
+function formatFlashcardNetworkError({ context, url, error, hint = "" }) {
+  const message = String(error?.message || error || "").trim();
+  if (!message || /Failed to fetch/i.test(message) || error instanceof TypeError) {
+    return `${context} request failed for ${url}. ${hint}`.trim();
+  }
+  return `${context} request failed for ${url}: ${message}`;
+}
+
+function createRandomToken(byteLength = 32) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return toBase64Url(bytes);
+}
+
+function toBase64Url(bytes) {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
 }
 
 async function getFlashcardDeckState() {
@@ -660,13 +962,19 @@ async function getPreferredFlashcardModel(deckId, userId, definition, sourceMeta
   }
 
   const normalizedDefinition = definition ? normalizeDefinitionForCard(definition) : null;
-  const isChineseDefinition = normalizedDefinition
-    ? shouldUseChineseFlashcardFormat(normalizedDefinition, sourceMeta)
-    : false;
-  if (isChineseDefinition) {
+  const miningLanguage = normalizedDefinition
+    ? getMiningFlashcardLanguage(normalizedDefinition, sourceMeta)
+    : "";
+  if (miningLanguage === "chinese") {
     const chineseMiningModel = models.find((model) => hasNamedChineseMiningFields(model.fields));
     if (chineseMiningModel) {
       return chineseMiningModel;
+    }
+  }
+  if (miningLanguage === "korean") {
+    const koreanMiningModel = models.find((model) => hasNamedKoreanMiningFields(model.fields));
+    if (koreanMiningModel) {
+      return koreanMiningModel;
     }
   }
 
@@ -687,14 +995,19 @@ async function getPreferredFlashcardModel(deckId, userId, definition, sourceMeta
 
 async function buildFlashcardFields({ model, definition, contextText, sourceMeta }) {
   const normalizedDefinition = normalizeDefinitionForCard(definition);
-  const isChineseDefinition = shouldUseChineseFlashcardFormat(normalizedDefinition, sourceMeta);
-  const chineseCardContent = !model.isCloze && isChineseDefinition
+  const miningLanguage = getMiningFlashcardLanguage(normalizedDefinition, sourceMeta);
+  const miningCardContent = !model.isCloze && miningLanguage === "chinese"
     ? await buildChineseFlashcardContent({
       definition: normalizedDefinition,
       contextText
     })
-    : null;
-  const backContent = chineseCardContent?.back || buildFlashcardBackContent({
+    : !model.isCloze && miningLanguage === "korean"
+      ? await buildKoreanFlashcardContent({
+        definition: normalizedDefinition,
+        contextText
+      })
+      : null;
+  const backContent = miningCardContent?.back || buildFlashcardBackContent({
     definition: normalizedDefinition,
     contextText,
     sourceMeta
@@ -715,14 +1028,20 @@ async function buildFlashcardFields({ model, definition, contextText, sourceMeta
     return fields;
   }
 
-  if (chineseCardContent && applyNamedChineseMiningFields(fields, model.fields, chineseCardContent, sourceMeta)) {
+  if (miningLanguage === "chinese" && miningCardContent
+    && applyNamedChineseMiningFields(fields, model.fields, miningCardContent, sourceMeta)) {
+    return fields;
+  }
+
+  if (miningLanguage === "korean" && miningCardContent
+    && applyNamedKoreanMiningFields(fields, model.fields, miningCardContent, sourceMeta)) {
     return fields;
   }
 
   const frontField = pickFieldName(model.fields, ["Front", "Expression", "Word", "Term"]) || model.fields[0];
   const backField = pickFieldName(model.fields, ["Back", "Meaning", "Definition", "Answer"]) || model.fields[1] || model.fields[0];
 
-  fields[frontField] = chineseCardContent?.front || normalizedDefinition.title;
+  fields[frontField] = miningCardContent?.front || normalizedDefinition.title;
   if (backField !== frontField) {
     fields[backField] = backContent;
   }
@@ -742,6 +1061,7 @@ function normalizeDefinitionForCard(definition) {
   const meta = typeof definition?.meta === "string" ? definition.meta.trim() : "";
   const language = typeof definition?.language === "string" ? definition.language.trim().toLowerCase() : "";
   const pinyin = typeof definition?.pinyin === "string" ? definition.pinyin.trim() : "";
+  const romanization = typeof definition?.romanization === "string" ? definition.romanization.trim() : "";
   const english = typeof definition?.english === "string" ? definition.english.trim() : "";
   const entries = Array.isArray(definition?.entries)
     ? definition.entries
@@ -766,19 +1086,40 @@ function normalizeDefinitionForCard(definition) {
     entries,
     language,
     pinyin,
+    romanization,
     english
   };
 }
 
-function shouldUseChineseFlashcardFormat(definition, sourceMeta) {
-  if (definition.language === "chinese") {
-    return true;
+function normalizeMiningFlashcardLanguage(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (!normalized) return "";
+  if (normalized === "chinese" || normalized === "zh" || normalized === "cmn" || normalized.startsWith("zh-")) {
+    return "chinese";
+  }
+  if (normalized === "korean" || normalized === "ko" || normalized === "kor" || normalized.startsWith("ko-")) {
+    return "korean";
+  }
+  return "";
+}
+
+function getMiningFlashcardLanguage(definition, sourceMeta) {
+  const definitionLanguage = normalizeMiningFlashcardLanguage(definition?.language);
+  if (definitionLanguage === "chinese" || definitionLanguage === "korean") {
+    return definitionLanguage;
   }
 
-  const hintedLanguage = normalizeLookupLanguageCode(
+  const hintedLanguage = normalizeMiningFlashcardLanguage(
     sourceMeta?.languageCode || sourceMeta?.language || inferSubtitleLanguageCodeFromFileName(sourceMeta?.fileName)
   );
-  return hintedLanguage === "chinese" && hasHanCharacters(definition.title);
+  if (hintedLanguage === "chinese" && hasHanCharacters(definition?.title)) {
+    return "chinese";
+  }
+  if (hintedLanguage === "korean" && hasHangulCharacters(definition?.title)) {
+    return "korean";
+  }
+
+  return "";
 }
 
 async function buildChineseFlashcardContent({ definition, contextText }) {
@@ -803,6 +1144,33 @@ async function buildChineseFlashcardContent({ definition, contextText }) {
       wordEnglish,
       sentence,
       sentenceDetails.pinyin,
+      sentenceDetails.english
+    ], { preserveEmpty: true })
+  };
+}
+
+async function buildKoreanFlashcardContent({ definition, contextText }) {
+  const sentence = String(contextText || "").trim();
+  const sentenceDetails = sentence ? await lookupKoreanSentenceDetails(sentence) : { romanization: "", english: "" };
+  const wordEnglish = definition.english || extractPrimaryDefinitionEnglish(definition);
+
+  return {
+    korean: definition.title,
+    romanization: definition.romanization,
+    english: wordEnglish,
+    koreanSentence: sentence,
+    koreanSentenceRomanization: sentenceDetails.romanization,
+    englishSentence: sentenceDetails.english,
+    front: renderFlashcardLines([
+      definition.title,
+      sentence
+    ], { preserveEmpty: false }),
+    back: renderFlashcardLines([
+      definition.title,
+      definition.romanization,
+      wordEnglish,
+      sentence,
+      sentenceDetails.romanization,
       sentenceDetails.english
     ], { preserveEmpty: true })
   };
@@ -863,6 +1231,66 @@ function applyNamedChineseMiningFields(fields, fieldNames, chineseCardContent, s
   return populatedAnyField;
 }
 
+function hasNamedKoreanMiningFields(fieldNames) {
+  const normalizedFields = new Set((Array.isArray(fieldNames) ? fieldNames : []).map(normalizeFlashcardFieldKey));
+  return normalizedFields.has("korean") && normalizedFields.has("korean sentence");
+}
+
+function applyNamedKoreanMiningFields(fields, fieldNames, koreanCardContent, sourceMeta) {
+  let populatedAnyField = false;
+  const sourceNotes = buildFlashcardNotes(sourceMeta);
+
+  for (const fieldName of fieldNames) {
+    const normalizedField = normalizeFlashcardFieldKey(fieldName);
+    if (normalizedField === "korean") {
+      fields[fieldName] = koreanCardContent.korean;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "romanization") {
+      fields[fieldName] = koreanCardContent.romanization;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "english") {
+      fields[fieldName] = koreanCardContent.english;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "korean sentence") {
+      fields[fieldName] = koreanCardContent.koreanSentence;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "korean sentence romanization") {
+      fields[fieldName] = koreanCardContent.koreanSentenceRomanization;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "english sentence") {
+      fields[fieldName] = koreanCardContent.englishSentence;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "video") {
+      fields[fieldName] = "";
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "source") {
+      fields[fieldName] = sourceNotes;
+      populatedAnyField = true;
+      continue;
+    }
+    if (normalizedField === "tags") {
+      fields[fieldName] = "";
+      populatedAnyField = true;
+    }
+  }
+
+  return populatedAnyField;
+}
+
 function normalizeFlashcardFieldKey(value) {
   return String(value || "")
     .trim()
@@ -895,18 +1323,36 @@ function extractPrimaryDefinitionEnglish(definition) {
 }
 
 async function lookupChineseSentenceDetails(sentence) {
+  const details = await lookupTranslatedSentenceDetails(sentence, {
+    sourceLanguage: "zh-CN",
+    cache: chineseSentenceCache
+  });
+  return {
+    pinyin: details.romanization,
+    english: details.english
+  };
+}
+
+async function lookupKoreanSentenceDetails(sentence) {
+  return lookupTranslatedSentenceDetails(sentence, {
+    sourceLanguage: "ko",
+    cache: koreanSentenceCache
+  });
+}
+
+async function lookupTranslatedSentenceDetails(sentence, { sourceLanguage, cache }) {
   const normalizedSentence = String(sentence || "").trim();
   if (!normalizedSentence) {
-    return { pinyin: "", english: "" };
+    return { romanization: "", english: "" };
   }
 
-  if (chineseSentenceCache.has(normalizedSentence)) {
-    return chineseSentenceCache.get(normalizedSentence);
+  if (cache.has(normalizedSentence)) {
+    return cache.get(normalizedSentence);
   }
 
   const url = new URL(GOOGLE_TRANSLATE_API);
   url.searchParams.set("client", "gtx");
-  url.searchParams.set("sl", "zh-CN");
+  url.searchParams.set("sl", sourceLanguage);
   url.searchParams.set("tl", "en");
   url.searchParams.append("dt", "t");
   url.searchParams.append("dt", "rm");
@@ -920,19 +1366,19 @@ async function lookupChineseSentenceDetails(sentence) {
 
     const payload = await response.json();
     const details = {
-      pinyin: extractGoogleTranslateRomanization(payload),
+      romanization: extractGoogleTranslateRomanization(payload),
       english: extractGoogleTranslateText(payload)
     };
 
-    chineseSentenceCache.set(normalizedSentence, details);
-    if (chineseSentenceCache.size > 200) {
-      const firstKey = chineseSentenceCache.keys().next().value;
-      if (firstKey) chineseSentenceCache.delete(firstKey);
+    cache.set(normalizedSentence, details);
+    if (cache.size > 200) {
+      const firstKey = cache.keys().next().value;
+      if (firstKey) cache.delete(firstKey);
     }
 
     return details;
   } catch (error) {
-    return { pinyin: "", english: "" };
+    return { romanization: "", english: "" };
   }
 }
 
@@ -1128,54 +1574,8 @@ function escapeFlashcardHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-async function loginOrRegisterFlashcardUser({ email, password }) {
-  const normalizedEmail = String(email || "").trim().toLowerCase();
-  const normalizedPassword = String(password || "").trim();
-
-  if (!normalizedEmail || !normalizedEmail.includes("@")) {
-    throw new Error("Enter a valid email address.");
-  }
-
-  if (!normalizedPassword) {
-    throw new Error("Enter your password.");
-  }
-
-  let payload = await postFlashcardAuth("/api/users/login", {
-    email: normalizedEmail,
-    password: normalizedPassword
-  });
-
-  if (payload.status === 401) {
-    payload = await postFlashcardAuth("/api/users/register", {
-      email: normalizedEmail,
-      password: normalizedPassword
-    });
-  }
-
-  if (!payload.ok) {
-    throw new Error(payload.error || payload.message || `Request failed (${payload.status})`);
-  }
-
-  return saveFlashcardAuthUser(payload.user);
-}
-
-async function postFlashcardAuth(path, body) {
-  const { response, data } = await fetchFlashcardJson(path, {
-    method: "POST",
-    body
-  });
-
-  return {
-    status: response.status,
-    ok: response.ok && !!data?.ok,
-    user: data?.user || null,
-    error: data?.error || "",
-    message: data?.message || ""
-  };
-}
-
 async function fetchFlashcardFormData(path, formData) {
-  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+  const response = await fetchFlashcardWithAuth(`${FLASHCARD_APP_BASE}${path}`, {
     method: "POST",
     headers: {
       Accept: "application/json"
@@ -1201,7 +1601,7 @@ async function fetchFlashcardFormData(path, formData) {
 }
 
 async function fetchFlashcardJson(path, options = {}) {
-  const response = await fetch(`${FLASHCARD_APP_BASE}${path}`, {
+  const response = await fetchFlashcardWithAuth(`${FLASHCARD_APP_BASE}${path}`, {
     method: options.method || "GET",
     headers: {
       Accept: "application/json",
@@ -1227,6 +1627,60 @@ async function fetchFlashcardJson(path, options = {}) {
     user: data?.user || null,
     decks: data?.decks || null
   };
+}
+
+async function fetchFlashcardWithAuth(url, init = {}) {
+  const headers = new Headers(init.headers || {});
+  const accessToken = await ensureFlashcardAccessToken({ interactive: false });
+
+  if (accessToken) {
+    headers.set("Authorization", `Bearer ${accessToken}`);
+  }
+
+  let response;
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers
+    });
+  } catch (error) {
+    throw new Error(formatFlashcardNetworkError({
+      context: "Cognito API",
+      url,
+      error,
+      hint: "Check that the configured flashcard app URL is reachable from the browser extension."
+    }));
+  }
+
+  if (response.status === 401 && accessToken) {
+    const refreshedToken = await ensureFlashcardAccessToken({
+      interactive: false,
+      forceRefresh: true
+    });
+
+    if (refreshedToken) {
+      headers.set("Authorization", `Bearer ${refreshedToken}`);
+      try {
+        response = await fetch(url, {
+          ...init,
+          headers
+        });
+      } catch (error) {
+        throw new Error(formatFlashcardNetworkError({
+          context: "Cognito API retry",
+          url,
+          error,
+          hint: "The first authenticated request returned 401 and the retry could not reach the server."
+        }));
+      }
+    }
+
+    if (response.status === 401) {
+      await clearFlashcardAuthUser();
+    }
+  }
+
+  return response;
 }
 
 function formatLoadMessage({ fileName, entryName, anilistId, anilistTitle, usedResolvedAniList }) {
@@ -1650,6 +2104,10 @@ function normalizeLookupLanguageCode(value) {
 
 function hasHanCharacters(value) {
   return /\p{Script=Han}/u.test(String(value || ""));
+}
+
+function hasHangulCharacters(value) {
+  return /\p{Script=Hangul}/u.test(String(value || ""));
 }
 
 function hasJapaneseKana(value) {

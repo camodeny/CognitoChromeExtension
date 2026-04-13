@@ -1511,6 +1511,7 @@ function showDefinitionCard(definition, anchorEl) {
     meta: definition.meta || "",
     language: definition.language || "",
     pinyin: definition.pinyin || "",
+    romanization: definition.romanization || "",
     english: definition.english || "",
     entries: Array.isArray(definition.entries) ? definition.entries : [],
     sourceUrl: definition.sourceUrl || "",

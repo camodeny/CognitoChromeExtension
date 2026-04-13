@@ -3,8 +3,10 @@
   "name": "Cognito Miner",
   "version": "0.1.2",
   "description": "A Chrome extension to extract and display subtitles, with support for multiple languages and customizable display options. One click sentence mining and translation.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2IcZemMn9pTofhhQ/IMyEpQ9BiJZg8f+cFohuOTo+MDKiDppth6XIsoCMSezSLdYxQNhS8n9y9LGiROZsGw0ejAjQ+5em//y6HmbQMOnlr4LnS12kby7nZIz/os7VJLxZuuqVjRMsZjbqEZq0xkSmw6KI9DviE3jC6Z3SgBOTasD2ed99OgwC5x0TJr9AmA54k7qNJtgIqVIbG+i5+7GfV1ZnPbScsQ4V6jq1MIX/Nzx4a6BOR3iKkbQs3U9+LTltBCkBfwSmmAB6AmGX3hgUJ32w4qw+4lbMj+ofioJYk/+BWQpNiz9THbEqbdaG79nCBJX5Z9Cz8qBLSMk4I0PXwIDAQAB",
   "permissions": [
     "activeTab",
+    "identity",
     "scripting",
     "storage",
     "tabs"

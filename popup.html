@@ -155,22 +155,17 @@
     <section class="section">
       <p class="section-title">Flashcard Account</p>
       <p class="section-copy">
-        Sign in to your Cognito Lingua account so the extension is ready to add cards later.
+        Sign in with the same Auth0 account you use for Cognito Lingua so the extension can load your decks and add cards.
       </p>
 
       <div id="authLoggedOut">
-        <div class="row">
-          <label for="flashcardEmail">Email</label>
-          <input id="flashcardEmail" type="email" placeholder="you@example.com" autocomplete="username" />
-        </div>
+        <p class="section-copy">
+          The extension opens Auth0 in a browser sign-in flow, then reuses that bearer token for Cognito API calls.
+        </p>
 
-        <div class="row">
-          <label for="flashcardPassword">Password</label>
-          <input id="flashcardPassword" type="password" placeholder="Enter your password" autocomplete="current-password" />
-        </div>
-
-        <div class="buttons buttons-single">
-          <button id="loginBtn">Sign in or create account</button>
+        <div class="buttons">
+          <button id="loginBtn">Sign in with Auth0</button>
+          <button id="openFlashcardAppLoggedOutBtn" class="secondary">Open app</button>
         </div>
       </div>
 

@@ -8,13 +8,14 @@ A Chrome Manifest V3 extension that:
 - searches the Jimaku API for a matching entry,
 - fetches subtitles for a selected episode,
 - downloads the best subtitle candidate,
-- signs in to the configured Cognito Lingua flashcard app from the popup,
+- signs in to the configured Cognito Lingua Auth0 tenant from the popup,
 - renders the subtitle text as bottom captions plus an optional `asbplayer`-style sidebar next to the player, controlled from the extension popup.
 
 ## What it supports
 
 - Jimaku API auth via `Authorization` header
-- Cognito Lingua account sign-in via `POST /api/users/login` with a register fallback to `POST /api/users/register`
+- Cognito Lingua Auth0 sign-in via Chrome's `identity.launchWebAuthFlow` + PKCE
+- Cognito Lingua API auth via `Authorization: Bearer <access_token>`
 - Cognito Lingua deck selection via `GET /api/decks?user_id=...`
 - One-click card creation from the definition card via `GET /api/decks/{deckId}/models` and `POST /api/decks/{deckId}/cards`
 - AniList GraphQL title lookup via `https://graphql.anilist.co`
@@ -46,7 +47,7 @@ A Chrome Manifest V3 extension that:
 2. Open a page with an HTML5 video stream.
 3. Click the extension icon.
 4. On YouTube watch pages, click **Load subtitles** to pull the video's own captions directly.
-5. Sign in to your configured Cognito Lingua account from the popup and choose the deck you want the extension to use for future flashcard actions.
+5. Sign in with Auth0 from the popup and choose the deck you want the extension to use for future flashcard actions.
 6. On non-YouTube pages, paste your Jimaku API key.
 7. Click **Auto detect** or fill in title / episode manually.
 8. Optionally provide an AniList ID for a more reliable match. If you leave it blank, the extension now resolves one from AniList automatically before searching Jimaku.
@@ -61,7 +62,7 @@ If you want this turned into a site-specific extension for a particular streamin
 
 ## Flashcard app environment
 
-The extension reads its flashcard app base URL from `env-config.js`. That file can be regenerated from shell environment variables:
+The extension reads its flashcard app base URL and Auth0 settings from `env-config.js`. That file can be regenerated from shell environment variables:
 
 ```sh
 FLASHCARD_APP_ENV=local ./scripts/render-env-config.sh
@@ -80,5 +81,17 @@ You can also override the URL directly:
 ```sh
 FLASHCARD_APP_ENV=local FLASHCARD_APP_URL=http://localhost:3000 ./scripts/render-env-config.sh
 ```
+
+Auth0 overrides:
+
+```sh
+FLASHCARD_AUTH0_DOMAIN=dev-qfub7jmadyctnphv.us.auth0.com \
+FLASHCARD_AUTH0_CLIENT_ID=hgcmHd9kMaJlgOIK9pHGFqsmtdvts86v \
+FLASHCARD_AUTH0_AUDIENCE=https://cognito-api \
+FLASHCARD_AUTH0_USE_REFRESH_TOKENS=false \
+./scripts/render-env-config.sh
+```
+
+The extension uses Chrome's redirect URL for Auth0 callbacks. After loading the unpacked extension, add the URL returned by `chrome.identity.getRedirectURL("auth0")` for that installed extension ID to the Auth0 application's allowed callback URLs and logout URLs.
 
 After regenerating `env-config.js`, reload the unpacked extension in Chrome.

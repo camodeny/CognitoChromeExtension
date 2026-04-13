@@ -6,8 +6,6 @@ const apiKeyInput = $("apiKey");
 const titleInput = $("title");
 const episodeInput = $("episode");
 const anilistIdInput = $("anilistId");
-const flashcardEmailInput = $("flashcardEmail");
-const flashcardPasswordInput = $("flashcardPassword");
 const authLoggedOutEl = $("authLoggedOut");
 const authLoggedInEl = $("authLoggedIn");
 const authUserEl = $("authUser");
@@ -17,6 +15,7 @@ const flashcardDeckMetaEl = $("flashcardDeckMeta");
 const loginBtn = $("loginBtn");
 const logoutBtn = $("logoutBtn");
 const openFlashcardAppBtn = $("openFlashcardAppBtn");
+const openFlashcardAppLoggedOutBtn = $("openFlashcardAppLoggedOutBtn");
 const popupTitleEl = $("popupTitle");
 const popupSubheadingEl = $("popupSubheading");
 const youtubeModeCardEl = $("youtubeModeCard");
@@ -70,11 +69,12 @@ function renderFlashcardAuthState() {
 
 function setFlashcardAuthBusy(isBusy) {
   loginBtn.disabled = isBusy;
-  flashcardEmailInput.disabled = isBusy;
-  flashcardPasswordInput.disabled = isBusy;
   logoutBtn.disabled = isBusy;
   openFlashcardAppBtn.disabled = isBusy;
-  loginBtn.textContent = isBusy ? "Signing in..." : "Sign in or create account";
+  if (openFlashcardAppLoggedOutBtn) {
+    openFlashcardAppLoggedOutBtn.disabled = isBusy;
+  }
+  loginBtn.textContent = isBusy ? "Opening Auth0..." : "Sign in with Auth0";
 }
 
 function renderFlashcardDeckState() {
@@ -548,27 +548,11 @@ async function clearOverlay() {
 }
 
 async function loginToFlashcardApp() {
-  const email = flashcardEmailInput.value.trim();
-  const password = flashcardPasswordInput.value;
-
-  if (!email || !email.includes("@")) {
-    setStatus("Enter a valid flashcard account email.", true);
-    flashcardEmailInput.focus();
-    return;
-  }
-
-  if (!password.trim()) {
-    setStatus("Enter your flashcard account password.", true);
-    flashcardPasswordInput.focus();
-    return;
-  }
-
   setFlashcardAuthBusy(true);
 
   try {
     const response = await chrome.runtime.sendMessage({
-      type: "FLASHCARD_LOGIN_OR_REGISTER",
-      payload: { email, password }
+      type: "FLASHCARD_AUTH_LOGIN"
     });
 
     if (!response?.ok) {
@@ -578,12 +562,11 @@ async function loginToFlashcardApp() {
     flashcardUser = response.user || null;
     flashcardDecks = [];
     selectedFlashcardDeckId = "";
-    flashcardPasswordInput.value = "";
     renderFlashcardAuthState();
     await refreshFlashcardDecks();
-    setStatus(`Signed in to Cognito Lingua as ${flashcardUser?.email || email}.`);
+    setStatus(`Signed in to Cognito Lingua as ${flashcardUser?.email || "your account"}.`);
   } catch (error) {
-    setStatus(`Flashcard login failed: ${error.message}`, true);
+    setStatus(`Flashcard sign-in failed: ${error.message}`, true);
   } finally {
     setFlashcardAuthBusy(false);
   }
@@ -601,7 +584,6 @@ async function logoutFromFlashcardApp() {
     flashcardUser = null;
     flashcardDecks = [];
     selectedFlashcardDeckId = "";
-    flashcardPasswordInput.value = "";
     renderFlashcardAuthState();
     setStatus("Signed out of Cognito Lingua.");
   } catch (error) {
@@ -623,20 +605,13 @@ $("clearBtn").addEventListener("click", clearOverlay);
 loginBtn.addEventListener("click", loginToFlashcardApp);
 logoutBtn.addEventListener("click", logoutFromFlashcardApp);
 openFlashcardAppBtn.addEventListener("click", openFlashcardApp);
+if (openFlashcardAppLoggedOutBtn) {
+  openFlashcardAppLoggedOutBtn.addEventListener("click", openFlashcardApp);
+}
 refreshFlashcardDecksBtn.addEventListener("click", () => {
   refreshFlashcardDecks({ showStatus: true });
 });
 flashcardDeckSelectEl.addEventListener("change", updateSelectedFlashcardDeck);
-flashcardEmailInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    loginToFlashcardApp();
-  }
-});
-flashcardPasswordInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    loginToFlashcardApp();
-  }
-});
 
 [apiKeyInput, titleInput, episodeInput, anilistIdInput].forEach((input) => {
   input.addEventListener("input", () => schedulePersistStatus());
